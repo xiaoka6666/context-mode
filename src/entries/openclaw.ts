@@ -176,7 +176,7 @@ export default {
     let payloadPromise: Promise<string> | undefined;
     let promptHint = ""; // the last UserPromptSubmit hook stdout (the pending-compact summary, when one is due)
     const journal = ownJournal(); // D-HF-INPROC-JOURNAL-1
-    let commitChain: Promise<{ status: "committed" | "duplicate" }> | undefined; // serializes concurrent commitTurn calls
+    let commitChain: Promise<unknown> | undefined; // serializes concurrent commitTurn calls; kept resolved even when an attempt fails (see commitTurn)
     let commitDataRoot: string | undefined; // memoized resolveConfigDir(env) (one mkdir + realpath)
 
     const call = (raw: Record<string, unknown>): Promise<HookOutput> =>
@@ -275,7 +275,11 @@ export default {
     // turn's prompt hint into the system prompt. Priority 5, after the host's resume-style injections (v2.2.0
     // used 10 for the snapshot, 5 for the routing block; this row keeps one handler).
     api.on("before_prompt_build", async () => {
-      const text = [await payloadFor(), promptHint].filter((s) => s !== "").join("\n\n");
+      const hint = promptHint;
+      // Consume-once: a re-run of this hook in the same turn (a model retry) must not re-inject the hint it
+      // already consumed. payloadFor() stays memoized, so the payload itself is still injected on a retry.
+      promptHint = "";
+      const text = [await payloadFor(), hint].filter((s) => s !== "").join("\n\n");
       if (text === "") return undefined;
       return { appendSystemContext: text };
     }, { priority: 5 });
@@ -354,8 +358,13 @@ export default {
         }
         commitDataRoot ??= resolveConfigDir(env);
         const root = commitDataRoot;
-        commitChain = (commitChain ?? Promise.resolve()).then(() => ({ status: recordTurnCommit(root, key) }));
-        return commitChain;
+        // A failed commit (a disk error in atomicWriteFile) must not poison the chain: the host re-runs the same
+        // advancement key, and a rejected commitChain would reject every later key of this session. This call
+        // still surfaces its own rejection so the outbox re-queues it; the chain itself stays resolved, and
+        // recordTurnCommit is idempotent, so the re-run of the same key is safe.
+        const attempt = (commitChain ?? Promise.resolve()).then(() => ({ status: recordTurnCommit(root, key) }));
+        commitChain = attempt.catch(() => undefined);
+        return attempt;
       },
     }));
   },

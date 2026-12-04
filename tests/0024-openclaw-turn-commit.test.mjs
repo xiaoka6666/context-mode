@@ -6,14 +6,14 @@
 // so D5 finds the release fixtures instead of the host's dist.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { recordTurnCommit, TURN_COMMIT_LEDGER_FILE, MAX_LEDGER_KEYS } from "../src/core/ops/turn-commit-ledger.ts";
 import { ownBundleDir, pinOwnBundleDir, bundleDirOf } from "../src/core/ops/bundle-dir.ts";
-import { BUNDLE_DIR_ENV } from "../src/core/contracts/constants.ts";
+import { BUNDLE_DIR_ENV, DATA_DIR_ENV } from "../src/core/contracts/constants.ts";
 import openclawEntry from "../src/entries/openclaw.ts";
 
 function scratchDir(t) {
@@ -90,4 +90,33 @@ test("entry register: BUNDLE_DIR_ENV wins over the module walk (the OpenClaw gat
   process.env[BUNDLE_DIR_ENV] = bundle; // valid: holds server.mjs
   openclawEntry.register(noop);
   assert.equal(ownBundleDir(), bundle);
+});
+
+test("entry commitTurn: a failed commit does not poison the chain for later keys", async (t) => {
+  // The ledger path is occupied by a directory: readLedger swallows the EISDIR read and returns an empty
+  // ledger, but atomicWriteFile cannot rename over a directory, so recordTurnCommit fails deterministically.
+  const root = mkdtempSync(join(tmpdir(), "cm-poison-"));
+  mkdirSync(join(root, TURN_COMMIT_LEDGER_FILE));
+  const prevEnv = process.env[DATA_DIR_ENV];
+  process.env[DATA_DIR_ENV] = root;
+  t.after(() => {
+    if (prevEnv === undefined) delete process.env[DATA_DIR_ENV];
+    else process.env[DATA_DIR_ENV] = prevEnv;
+    rmSync(root, { recursive: true, force: true });
+  });
+  let engineFactory;
+  openclawEntry.register({
+    on() {},
+    registerHook() {},
+    registerTool() {},
+    onDiagnosticEvent() {},
+    registerContextEngine(id, factory) { engineFactory = factory; },
+  });
+  const engine = engineFactory();
+  const e1 = await engine.commitTurn({ advancementKey: "k1" }).catch((e) => e);
+  const e2 = await engine.commitTurn({ advancementKey: "k2" }).catch((e) => e);
+  assert.ok(e1 instanceof Error); // the first commit fails on the unwritable ledger
+  assert.ok(e2 instanceof Error); // ...and so does the second
+  // ...but with its own fresh error: a poisoned commitChain would replay the very same rejection.
+  assert.notStrictEqual(e1, e2);
 });

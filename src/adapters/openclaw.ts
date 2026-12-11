@@ -85,6 +85,10 @@ export function encode(ev: CanonicalHookEvent, d: Decision, _extra?: string): Ho
     case "deny":
       if (ev.event !== "PreToolUse") return { stdout: "", exitCode: 0 };
       return { stdout: d.rewritten === undefined ? d.reason : d.rewritten + "\n" + d.reason, exitCode: 2 };
+    case "ask":
+      // D-1465-CC-ASK-1: permissions.ask is a Claude Code rule. OpenClaw's hook channel has no ask
+      // prompt, so degrade to deny instead of silently allowing an approval the user asked for.
+      return { stdout: d.reason, exitCode: 2 };
     case "replace":
       return { stdout: ev.event === "PostToolUse" ? d.output : "", exitCode: 0 };
   }

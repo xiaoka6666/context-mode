@@ -1,6 +1,7 @@
 // impl/02 §11, impl/00 §4 signatures (DEVIATIONS D-M1-1: null for a missing seq, optional kind kept).
 // Read-only: WAL readers never block on BEGIN IMMEDIATE writers, so no transaction here.
-import type { DbHandle, EventKind, JournalRow } from "../contracts/types.ts";
+import type { DbHandle, EventKind, JournalRow, StateRow } from "../contracts/types.ts";
+import { MAX_CANDIDATES } from "../contracts/constants.ts";
 
 /**
  * Rows of one session in seq order, optionally of one kind. An empty or unknown session id
@@ -16,6 +17,74 @@ export function readSessionEvents(db: DbHandle, sessionId: string, kind?: EventK
   return db.raw
     .prepare("SELECT * FROM events WHERE session_id = ? AND kind = ? ORDER BY seq ASC")
     .all(sessionId, kind) as unknown as JournalRow[];
+}
+
+/**
+ * #1457 (D-1457-LEAN-READ-2, design by @Lcstyle): this session's rows for the state block (renderState), seq order.
+ * One read of idx_events_session_seq_state (session_id, seq, kind, ok, path, turn) gives every row in seq order with
+ * no table read and no sort. The table is read by primary key only for rows the block renders from text: key and body
+ * of decision rows, body of the MAX_CANDIDATES + 1 newest prompts, key of index rows, tool and key of failing
+ * cmd/toolerr rows. A failure is open unless a later row of its key succeeded: one indexed lookup per failing key
+ * answers that, and the row it finds is returned with its key. Passing cmd/toolerr rows and cost rows add no line, so
+ * they are left out, except the newest row (session, upto and turn of the block). key and tool are null and body is ""
+ * on rows where the block does not use them. The block is the same as over readSessionEvents rows.
+ */
+export function readStateRows(db: DbHandle, sessionId: string): StateRow[] {
+  if (sessionId === "") return [];
+  const all = db.raw
+    .prepare(
+      "SELECT seq, session_id, kind, NULL AS tool, NULL AS key, path, ok, '' AS body, turn " +
+      "FROM events WHERE session_id = ? ORDER BY seq ASC",
+    )
+    .all(sessionId) as unknown as StateRow[];
+  const newest = all.at(-1);
+  if (newest === undefined) return [];
+  const keyRow = db.raw.prepare("SELECT tool, key FROM events WHERE seq = ?");
+  const textRow = db.raw.prepare("SELECT key, body FROM events WHERE seq = ?");
+  const laterOk = db.raw.prepare(
+    "SELECT seq FROM events WHERE session_id = ? AND kind IN ('cmd', 'toolerr') AND key = ? AND seq > ? AND ok = 1 LIMIT 1",
+  );
+  const prompts = all.filter((r) => r.kind === "prompt");
+  const firstText = prompts.length > MAX_CANDIDATES ? (prompts[prompts.length - 1 - MAX_CANDIDATES] as StateRow).seq : 0;
+
+  const out: StateRow[] = [];
+  const lastFail = new Map<string, number>(); // key -> seq of its newest failing row
+  for (const r of all) {
+    const failing = (r.kind === "cmd" || r.kind === "toolerr") && r.ok !== 1;
+    const fetch = r.kind === "decision" || (r.kind === "prompt" && r.seq >= firstText) ? textRow
+      : r.kind === "index" || failing ? keyRow : null;
+    if (fetch === null && r.kind !== "prompt" && r.kind !== "edit") continue; // a passing cmd/toolerr row or a cost row
+    if (fetch !== null) {
+      const got = fetch.get(r.seq);
+      if (got === undefined) continue; // cleanup removed the row after the first read
+      Object.assign(r, got);
+    }
+    if (failing && r.key !== null) lastFail.set(r.key, r.seq);
+    out.push(r);
+  }
+  // Every row of a key after its newest failure passed, so the first row the lookup finds is enough.
+  for (const [key, seq] of lastFail) {
+    const hit = laterOk.get(sessionId, key, seq) as { seq: number } | undefined;
+    const r = hit === undefined ? undefined : rowAt(all, hit.seq);
+    if (r === undefined) continue; // none, or written after the first read
+    r.key = key;
+    out.push(r);
+  }
+  out.sort((a, b) => a.seq - b.seq);
+  if (out.at(-1) !== newest) out.push(newest); // the highest seq, so seq order holds
+  return out;
+}
+
+/** The row with this seq in `rows` (seq ascending), or undefined. */
+function rowAt(rows: readonly StateRow[], seq: number): StateRow | undefined {
+  let lo = 0;
+  let hi = rows.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if ((rows[mid] as StateRow).seq < seq) lo = mid + 1;
+    else hi = mid;
+  }
+  return rows[lo]?.seq === seq ? rows[lo] : undefined;
 }
 
 /** Primary-key read behind ctx_resume(seq:N) (ADR-0009 §4). A missing row is null, never a throw. */

@@ -13,7 +13,7 @@ import { ctxSearch } from "../src/core/tools/search.ts";
 import { ctxStats } from "../src/core/tools/stats.ts";
 import { chunkText } from "../src/core/index/chunk.ts";
 import { getAdapter, ADAPTERS, hasRecall, hasReplace } from "../src/adapters/table.ts";
-import { SEARCH_TWIN_LINE, PERSISTED_FILE_LINE, SEARCH_WRAPPER_FILE, COMPACT_POINTER_LINE, OUTPUT_CAP, REPLACE_TRIGGER_BYTES, REPLACE_RETURN_BYTES, REPLACE_CHUNK_BYTES, SYNC_INDEX_MAX_BYTES, PENDING_COMPACT_META_PREFIX, DECISION_OPTION_KEY, DECISION_SOURCE, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_OPEN_TAG, STATE_BUDGET, HOOK_TIMEOUT_MS,D5_LAST_HOOK_ERROR, MCP_HINT_EVERY, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, REPLACE_HANDLE_LINE, REQUIRE_SECURITY_ENV, TOOL_ORDER, prefixToolNames } from "../src/core/contracts/constants.ts";
+import { SEARCH_TWIN_LINE, PERSISTED_FILE_LINE, SEARCH_WRAPPER_FILE, COMPACT_POINTER_LINE, OUTPUT_CAP, REPLACE_TRIGGER_BYTES, REPLACE_RETURN_BYTES, REPLACE_CHUNK_BYTES, SYNC_INDEX_MAX_BYTES, PENDING_COMPACT_META_PREFIX, DECISION_OPTION_KEY, DECISION_SOURCE, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_OPEN_TAG, STATE_BUDGET, HOOK_TIMEOUT_MS,D5_LAST_HOOK_ERROR, MCP_HINT_EVERY, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, REPLACE_HANDLE_LINE, REPLACE_READ_LINE, REQUIRE_SECURITY_ENV, TOOL_ORDER, prefixToolNames } from "../src/core/contracts/constants.ts";
 import { answerDecisions, askOptionLabels, listOptionLabels, optionEchoDecision } from "../src/core/hooks/decision.ts";
 import { decode } from "../src/adapters/claude-code.ts";
 import { openDb, closeDb, withWrite, metaGet } from "../src/core/store/db.ts";
@@ -130,6 +130,29 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.deepEqual(out, { stdout: "", exitCode: 0 });
     assert.equal(cap.lines.length, 1);
     assert.ok(cap.lines[0].startsWith("hooks: decode failed: "));
+  });
+
+  // #1477: a subprocess host owns no terminal, so its hook keeps the one stderr line. Pi, OMP and OpenCode run handleHook in
+  // their own process, where stderr is the host's TUI: there the failure writes 0 B to stderr. Both keep the hook-errors.log
+  // line (D-HNE-GUARD-1, doctor D5).
+  test("#1477 decode failure: in-process hosts write 0 B to stderr, claude-code keeps its line, all log it", async () => {
+    const logged = () => { try { return readFileSync(hookLogPath(env), "utf8").split("\n").filter((l) => l !== "").length; } catch { return 0; } };
+    const run = async (agent, raw) => {
+      const before = logged();
+      const cap = captureStderr();
+      let out;
+      try { out = await handleHook(agent, raw, env); } finally { cap.restore(); }
+      return { out, stderr: cap.lines.join(""), logged: logged() - before };
+    };
+    for (const agent of ["pi", "omp", "opencode"]) {
+      const r = await run(agent, { type: "Nope" });
+      assert.deepEqual(r.out.exitCode, 0);
+      assert.equal(r.stderr, "", `${agent}: nothing on the host's terminal`);
+      assert.equal(r.logged, 1, `${agent}: one hook-errors.log line`);
+    }
+    const cc = await run("claude-code", { hook_event_name: "Nope" });
+    assert.ok(cc.stderr.startsWith("hooks: decode failed: "), cc.stderr);
+    assert.equal(cc.logged, 1, "claude-code: one hook-errors.log line");
   });
 
   test("no project: allow, no hint, no DB", async () => {
@@ -252,11 +275,44 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.deepEqual(bigRows.map((r) => ({ ...r })), [{ kind: "toolerr", ok: 0, bytes: 20012, returned_bytes: 20012 }]);
   });
 
+  test("PostToolUseFailure (#1449, ADR-0009 §1): a failed third-party MCP call starts the hook and writes a toolerr row", async () => {
+    const tool = "mcp__plugin_agy-fast_fast__run_checks";
+    const dir = join(root, "pkg-1449");
+    mkdirSync(dir, { recursive: true });
+    generateManifests(dir);
+    const [fail] = JSON.parse(readFileSync(join(dir, "hooks", "claude-code.json"), "utf8")).hooks.PostToolUseFailure;
+    assert.ok(new RegExp(fail.matcher).test(tool), "Claude Code starts the PostToolUseFailure hook for " + tool);
+    const p = cc({ hook_event_name: "PostToolUseFailure", tool_name: tool, tool_input: { checks: ["test"] }, tool_use_id: "toolu_f1449", error: "Exit code 3\nchecks failed", is_interrupt: false, duration_ms: 12 });
+    assert.equal((await handleHook("claude-code", p, env)).stdout, "");
+    const rows = await waitRows("SELECT kind, ok, key FROM events WHERE session_id = ?", [p.session_id], 1);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].kind, "toolerr");
+    assert.equal(rows[0].ok, 0);
+    assert.ok(rows[0].key.startsWith("mcp:plugin_agy-fast_fast:run_checks:"), rows[0].key);
+  });
+
   test("PostToolUse Edit: edit row with the file path", async () => {
     const p = cc({ hook_event_name: "PostToolUse", tool_name: "Edit", tool_input: { file_path: "/a/b.ts" }, tool_response: "ok" });
     await handleHook("claude-code", p, env);
     const rows = await waitRows("SELECT kind, path FROM events WHERE session_id = ?", [p.session_id], 1);
     assert.deepEqual(rows.map((r) => ({ ...r })), [{ kind: "edit", path: "/a/b.ts" }]);
+  });
+
+  // #1453: the Claude Code Edit tool_response holds originalFile; the model sees a short confirmation only.
+  // The edit row counts what reached the model (PRD §12, D-STATS-RET-1), and its body does not keep the old file.
+  test("#1453: PostToolUse Edit with originalFile: edit row bytes and body leave the old file out", async () => {
+    const original = "x".repeat(50000) + "\nconst a = 1;\n";
+    const resp = { filePath: "/a/big.ts", oldString: "const a = 1;", newString: "const a = 2;", originalFile: original, structuredPatch: [{ oldStart: 2, oldLines: 1, newStart: 2, newLines: 1, lines: ["-const a = 1;", "+const a = 2;"] }], userModified: false, replaceAll: false };
+    const p = cc({ hook_event_name: "PostToolUse", tool_name: "Edit", tool_input: { file_path: "/a/big.ts", old_string: "const a = 1;", new_string: "const a = 2;" }, tool_use_id: "toolu_e1453", tool_response: resp });
+    await handleHook("claude-code", p, env);
+    const rows = await waitRows("SELECT kind, path, bytes, sandbox_bytes, returned_bytes, body FROM events WHERE session_id = ?", [p.session_id], 1);
+    assert.equal(rows.length, 1);
+    const r = rows[0];
+    assert.equal(r.kind, "edit");
+    assert.equal(r.path, "/a/big.ts");
+    assert.ok(r.returned_bytes < 1024, "edit row counts " + r.returned_bytes + " B as sent");
+    assert.ok(r.sandbox_bytes < 1024 && r.bytes < 1024, "edit row bytes " + r.bytes + "/" + r.sandbox_bytes);
+    assert.ok(!String(r.body).includes("x".repeat(100)), "edit row body holds originalFile");
   });
 
   test("PostToolUse: clean Read and own ctx_* tool write no row (A25, ADR-0009 §0)", async () => {
@@ -391,7 +447,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.ok(Buffer.byteLength(replaced) <= REPLACE_RETURN_BYTES + 512, "within budget plus the more line");
     assert.ok(Buffer.byteLength(replaced) < Buffer.byteLength(text));
     assert.ok(replaced.includes("needle target"));
-    const more = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
+    const more = replaced.lastIndexOf("\nCut, ");
     assert.ok(more > 0, "the more line names ctx_search");
     const body = replaced.slice(0, more);
     // Whole chunks of the plain stdout (not the JSON tool_response): nothing cut, no escaped newlines.
@@ -442,7 +498,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     delete p.tool_input.description;
     const out = parsed(await handleHook("claude-code", p, env));
     const replaced = replacedText(out.updatedToolOutput);
-    const more = replaced.slice(replaced.lastIndexOf("\n" + CCP + "ctx_search("));
+    const more = replaced.slice(replaced.lastIndexOf("\nCut, "));
     assert.ok(!more.includes('ctx_search({queries:[""]'), "the ranked query is never empty: " + more);
     assert.ok(more.includes("cat big.log"), "the more line queries the command text: " + more);
   });
@@ -453,15 +509,21 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
       const out = parsed(await handleHook("claude-code", p, env));
       if (typeof out.updatedToolOutput !== "string") continue; // row has no replace channel for this tool
       const replaced = out.updatedToolOutput;
-      const more = replaced.slice(replaced.lastIndexOf("\n" + CCP + "ctx_search("));
+      const more = replaced.slice(replaced.lastIndexOf("\nCut, "));
+      // D-1480-STUB-READ-1 (#1480): a whole Read names the ordered read (queries:[""]) as its one call, not its path.
+      if (tool === "Read") {
+        assert.ok(more.includes(', stored whole. Call ' + CCP + 'ctx_search({queries:[""], source:') && more.includes("}) (in order)"), "Read: the ordered read is the one call: " + more);
+        continue;
+      }
       assert.ok(!more.includes('ctx_search({queries:[""]'), tool + ": the ranked query is never empty: " + more);
       assert.ok(more.includes(want), tool + ": the more line queries " + want + ": " + more);
     }
   });
 
   // #1445: "OMP: the replace pointer for `read` uses the tool name as the query". Pi, OMP (`path`, intent `i`) and
-  // OpenCode (`filePath`) read inputs name the file under READ_PATH_KEYS, so the pointer query is that path, not "read".
-  test("#1445: a pi, omp or opencode read replace queries the read path, never the tool name", async () => {
+  // OpenCode (`filePath`) read inputs name the file under READ_PATH_KEYS, so the pointer query was that path, not "read".
+  // D-1480-STUB-READ-1 (#1480): a whole read now names the ordered read, queries:[""], which gives the file back in order.
+  test("#1445: a pi, omp or opencode read replace names the ordered read, never the tool name", async () => {
     const text = Array.from({ length: 300 }, (_, k) => "line " + (k + 1) + " spill payload alpha beta gamma delta " + "x".repeat(30)).join("\n");
     const cases = [
       ["omp", { type: "tool_result", sessionId: "s-1445-omp", cwd: repo, toolName: "read", toolCallId: "c1", input: { path: "/tmp/omp-9.log", i: "Reading log file" }, content: [{ type: "text", text }], isError: false }, "/tmp/omp-9.log"],
@@ -481,9 +543,10 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
       assert.ok(line !== null, agent + ": the read output is replaced with a ctx_search pointer: " + out.stdout.slice(0, 300));
       assert.ok(Buffer.byteLength(out.stdout) < Buffer.byteLength(text), agent + ": savings stay: the replace is smaller than the output");
       const at = line.indexOf("queries:[") + 8;
-      got[agent] = JSON.parse(line.slice(at, line.indexOf("], source:", at) + 1))[0] === want;
+      const queries = JSON.parse(line.slice(at, line.indexOf("], source:", at) + 1));
+      got[agent] = queries.length === 1 && queries[0] === "" && line.includes(", stored whole. Call ") && !line.includes(want);
     }
-    assert.deepEqual(got, { omp: true, pi: true, opencode: true }, "each pointer queries the read path");
+    assert.deepEqual(got, { omp: true, pi: true, opencode: true }, "each pointer names the ordered read of the stored file");
   });
 
   // D-R41-READ-OFFSET-1 (#1314, joucarvalho): "Read with offset/limit over 4 KB comes back as a 96 B ctx_search pointer".
@@ -663,7 +726,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const p = mainBashPost(text);
     const out = parsed(await handleHook("claude-code", p, env));
     const replaced = replacedText(out.updatedToolOutput);
-    const more = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
+    const more = replaced.lastIndexOf("\nCut, ");
     assert.ok(more > 0, "the more line names ctx_search");
     assert.ok(Buffer.byteLength(replaced.slice(0, more)) <= REPLACE_RETURN_BYTES);
     assert.ok(replaced.includes("needle target"));
@@ -734,7 +797,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
       const src = query("SELECT id FROM sources WHERE session_id = ?", p.session_id);
       assert.equal(src.length, 1);
       const id = "s" + Number(src[0].id).toString(36);
-      const handle = CCP + "ctx_search({queries:[" + JSON.stringify(DOC_TOOL) + "], source:" + JSON.stringify(id) + "}) (" + Buffer.byteLength(text) + " B); queries:[\"\"] is in order.";
+      const handle = "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(DOC_TOOL) + "], source:" + JSON.stringify(id) + "}) ([\"\"] in order)";
       const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, DOC_TOOL, realpathSync.native(repo));
       assert.equal(replaced, body + handle + twin);
     }
@@ -882,6 +945,61 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.ok(Buffer.byteLength(out.updatedToolOutput[0].text) < Buffer.byteLength(text), "the model call is replaced");
   });
 
+  // D-1471-SCRIPT-CALL-1 (#1471, #1418): in Code Mode a script calls tools, and the host gives each such call an id that
+  // starts with repl_ or toolu_cc_ (Claude Code 2.1.331 binary: function Dmt(_){return _.startsWith("repl_")||
+  // _.startsWith("toolu_cc_")}). The result goes back to the script, not to the model, so the script gets it whole and
+  // the text is indexed. Payload: the issue's repro, Bash `seq 1 3000` (13893 B), and Read, Grep and MCP shapes.
+  const SEQ_3000 = Array.from({ length: 3000 }, (_, i) => String(i + 1)).join("\n") + "\n";
+  function scriptCallPosts(id) {
+    const n = SEQ_3000.split("\n").length;
+    return {
+      Bash: cc({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "seq 1 3000" }, tool_use_id: id,
+        tool_response: { stdout: SEQ_3000, stderr: "", interrupted: false, isImage: false } }),
+      Read: cc({ hook_event_name: "PostToolUse", tool_name: "Read", tool_input: { file_path: "/proj/mid.txt" }, tool_use_id: id,
+        tool_response: { type: "text", file: { filePath: "/proj/mid.txt", content: SEQ_3000, numLines: n, startLine: 1, totalLines: n } } }),
+      Grep: cc({ hook_event_name: "PostToolUse", tool_name: "Grep", tool_input: { pattern: "0" }, tool_use_id: id,
+        tool_response: { mode: "content", numFiles: 1, filenames: [], content: SEQ_3000, numLines: n } }),
+      MCP: cc({ hook_event_name: "PostToolUse", tool_name: "mcp__tix__list", tool_input: {}, tool_use_id: id,
+        tool_response: [{ type: "text", text: SEQ_3000 }] }),
+    };
+  }
+
+  test("D-1471-SCRIPT-CALL-1: a Code Mode script call (repl_, toolu_cc_) gets its large Bash, Read, Grep and MCP result whole, and it is indexed", async () => {
+    assert.equal(Buffer.byteLength(SEQ_3000), 13893, "the issue's seq 1 3000 output");
+    assert.ok(Buffer.byteLength(SEQ_3000) > REPLACE_TRIGGER_BYTES);
+    for (const id of ["repl_89caaca3-5d1e-4c2b-9f0a-1b2c3d4e5f60", "toolu_cc_6710359f2a7b4c8d"]) {
+      for (const [name, p] of Object.entries(scriptCallPosts(id))) {
+        const out = await handleHook("claude-code", p, env);
+        assert.deepEqual(out, { stdout: "", exitCode: 0 }, name + " " + id + ": the script got a replace: " + out.stdout.slice(0, 160));
+        const src = await waitRows("SELECT label FROM sources WHERE session_id = ?", [p.session_id], 1);
+        assert.equal(src.length, 1, name + " " + id + ": the script call output is indexed");
+        assert.ok(src[0].label.includes(id), src[0].label);
+      }
+    }
+  });
+
+  test("D-1471-SCRIPT-CALL-1: the model's own call (toolu_01) of the same outputs is still replaced", async () => {
+    for (const [name, p] of Object.entries(scriptCallPosts("toolu_01AbCdEf"))) {
+      const out = parsed(await handleHook("claude-code", p, env));
+      assert.notEqual(out, null, name + ": the model call is replaced");
+      assert.ok(Buffer.byteLength(JSON.stringify(out.updatedToolOutput)) < Buffer.byteLength(SEQ_3000), name + ": the replace is smaller");
+    }
+  });
+
+  // D-1471-SCRIPT-CALL-2 (#1418 side note): a script's own Read of a large file (for example an output the host saved
+  // to a file) returns to the script too, so it is not denied. The model's own Read of the same file still is.
+  test("D-1471-SCRIPT-CALL-2: PreToolUse Read of a large file from a script (repl_, toolu_cc_) is allowed; the model's Read (toolu_) is denied", async () => {
+    const big = join(repo, "script-read.log");
+    writeFileSync(big, "y".repeat(OUTPUT_CAP * 2));
+    const pre = (id) => cc({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: big }, tool_use_id: id });
+    for (const id of ["repl_d6a94406-1111-2222-3333-444455556666", "toolu_cc_d6a94406"]) {
+      const out = await handleHook("claude-code", pre(id), env);
+      assert.deepEqual(out, { stdout: "", exitCode: 0 }, id + ": the script's Read was denied: " + out.stdout.slice(0, 160));
+    }
+    const d = parsed(await handleHook("claude-code", pre("toolu_01Model"), env));
+    assert.equal(d.permissionDecision, "deny", "the model's Read is still denied");
+  });
+
   test("D-M7-RR-1: rows with no replace (codex, qwen) keep their one path: large PostToolUse is the empty allow", async () => {
     for (const agent of ["codex", "qwen"]) {
       const p = mainBashPost(bigText(40000));
@@ -948,7 +1066,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const text = bigText(16000);
     const out = parsed(await handleHook("claude-code", mainBashPost(text), env));
     const replaced = replacedText(out.updatedToolOutput);
-    const more = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
+    const more = replaced.lastIndexOf("\nCut, ");
     assert.ok(more > 0, "the more line names ctx_search");
     assert.ok(Buffer.byteLength(replaced.slice(0, more)) <= 512);
     assert.ok(replaced.includes("needle target"));
@@ -961,7 +1079,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const text = bigText(16000);
     const out = parsed(await handleHook("claude-code", mainBashPost(text), env));
     const replaced = replacedText(out.updatedToolOutput);
-    const more = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
+    const more = replaced.lastIndexOf("\nCut, ");
     assert.ok(more > 0, "the more line names ctx_search");
     assert.ok(Buffer.byteLength(replaced.slice(0, more)) <= 96);
     assert.ok(replaced.includes("needle target"));
@@ -984,7 +1102,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     post.tool_input = { command: "cat data/part1.txt" };
     const out = parsed(await handleHook("claude-code", post, env));
     const replaced = replacedText(out.updatedToolOutput);
-    const more = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
+    const more = replaced.lastIndexOf("\nCut, ");
     assert.ok(more > 0, "the more line names ctx_search");
     assert.ok(Buffer.byteLength(replaced.slice(0, more)) <= REPLACE_RETURN_BYTES);
     assert.ok(replaced.includes("SECRET-1 value=qz7k2m9x"), "the prompt term selects the asked-for line");
@@ -1078,15 +1196,118 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const nl = replaced.lastIndexOf("\n");
     assert.ok(nl > 0, "a body, then the handle line");
     const intent = p.tool_input.description ?? p.tool_input.command;
-    const golden = CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) (" + Buffer.byteLength(text) + " B); queries:[\"\"] is in order.";
+    const golden = "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) ([\"\"] in order)";
     // D-CC-POINTER-2 (#1358): the claude-code line then names the MCP-free search.mjs call; it sits outside the
     // selection budget, so the body is the same as before and the bound grows by the twin only.
     const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
     assert.equal(replaced.slice(nl + 1), golden + twin);
-    assert.equal(replaced.split("\n" + CCP + "ctx_search(").length, 2, "one call line, no second more line: " + replaced);
+    assert.equal(replaced.split("\nCut, ").length, 2, "one call line, no second more line: " + replaced);
     for (const r of lintPromptText(golden)) assert.ok(r.ok, r.rule + " " + JSON.stringify(r.matches));
     const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin);
     assert.ok(Buffer.byteLength(replaced) <= bound, Buffer.byteLength(replaced) + " > " + bound);
+  });
+
+  // #1454 (ADR-0027 line 83 "something is cut | I can see why, and the agent knows how to get the rest"): a 6128 B
+  // Bash output read as the one line END6000 plus the call line, so the model took END6000 for the whole output.
+  // D-1454-CUT-CUE-1: the handle line opens with a cut cue that names the full size, and the stub is no larger than
+  // the D-1439-ORDERED-HANDLE-1 form (savings stay the same or grow).
+  test("[#1454] D-1454-CUT-CUE-1: a cut Bash output says it is cut, with the full size, at no extra stub bytes", async () => {
+    const lines = Array.from({ length: 127 }, () => "x".repeat(47)).join("\n") + "\nEND6000\n";
+    const text = lines + "y".repeat(6128 - Buffer.byteLength(lines));
+    assert.equal(Buffer.byteLength(text), 6128);
+    const p = mainBashPost(text, "Print test output");
+    const replaced = replacedText(parsed(await handleHook("claude-code", p, env)).updatedToolOutput);
+    const src = query("SELECT id, label FROM sources WHERE session_id = ?", p.session_id);
+    assert.equal(src.length, 1, "the output is stored");
+    const id = "s" + Number(src[0].id).toString(36);
+    const intent = p.tool_input.description;
+    const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
+    const nl = replaced.lastIndexOf("\n");
+    const line = replaced.slice(nl + 1);
+    assert.ok(line.endsWith(twin), "the twin closes the line: " + line);
+    const handle = line.slice(0, line.length - twin.length);
+    const call = handle.indexOf(CCP + "ctx_search(");
+    assert.ok(call >= 0, "the line names the call: " + handle);
+    const cue = handle.slice(0, call);
+    assert.ok(cue.startsWith("Cut"), "the line opens with a cut cue, before the call: " + JSON.stringify(handle));
+    assert.ok(cue.includes(String(Buffer.byteLength(text)) + " B"), "the cue names the full size: " + JSON.stringify(handle));
+    assert.ok(handle.endsWith(' ([""] in order)'), "the ordered read stays named: " + handle);
+    // The D-1439-ORDERED-HANDLE-1 line, written out: the stub with the cue is not larger than with that line.
+    const before = CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) (6128 B); queries:[\"\"] is in order.";
+    // D-1474-CALL-VERB-1 (#1474): "Call" and the bracketed note keep the line at or under the D-1454 length; it counts inside the
+    // selection budget (D-CR3-HANDLE-1), so the stub stays inside the same bound.
+    assert.ok(Buffer.byteLength(handle) <= Buffer.byteLength(before), Buffer.byteLength(handle) + " > " + Buffer.byteLength(before) + ": " + handle);
+    const { moreLine } = await import("../src/core/index/select.ts");
+    const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin);
+    assert.ok(Buffer.byteLength(replaced) <= bound, "stub bytes do not grow: " + Buffer.byteLength(replaced) + " > " + bound);
+    // The unit: the same cue, at no more bytes, with and without the host prefix.
+    for (const pre of ["", CCP]) {
+      const u = REPLACE_HANDLE_LINE("q", "s1", 6128, pre);
+      assert.ok(u.startsWith("Cut") && u.slice(0, u.indexOf(pre + "ctx_search(")).includes("6128 B"), u);
+      assert.ok(Buffer.byteLength(u) <= Buffer.byteLength(pre + 'ctx_search({queries:["q"], source:"s1"}) (6128 B); queries:[""] is in order.'), u);
+    }
+  });
+
+  // #1474 (ADR-0027 FR2, line 83): small local models on pi did not act on "Cut, N B: ctx_search(...); queries:[""] in order":
+  // no verb, and a fragment after the call. D-1474-CALL-VERB-1: the cue is its own sentence, "Call" names the act,
+  // the ordered read is a bracketed note, and the line is not longer than the D-1454-CUT-CUE-1 line.
+  test("[#1474] D-1474-CALL-VERB-1: the handle line is a cut cue, then Call and the exact call, then the ordered-read note", () => {
+    for (const pre of ["", CCP]) {
+      for (const asked of ["", "2201 quantity wx"]) {
+        const u = REPLACE_HANDLE_LINE("cat inventory.csv", "s1", 10486, pre, asked);
+        const call = pre + "ctx_search({queries:[" + (asked === "" ? '"cat inventory.csv"' : '"cat inventory.csv","2201 quantity wx"') + '], source:"s1"})';
+        assert.equal(u, "Cut, 10486 B. Call " + call + ' ([""] in order)');
+        const old = "Cut, 10486 B: " + call + '; queries:[""] in order';
+        assert.ok(Buffer.byteLength(u) <= Buffer.byteLength(old), Buffer.byteLength(u) + " > " + Buffer.byteLength(old));
+      }
+    }
+  });
+
+  // #1480 (wowbbs, pi on win32, ADR-0027 FR2 and line 83): a whole-file read over the trigger came back as
+  // Cut, 4097 B. Call ctx_search({queries:["C:\\Users\\...\\edge-4097.txt"], source:"s1"}) ([""] in order)
+  // The path query doubles every backslash and finds nothing the ordered read does not; the ordered read is only a note.
+  // A whole Read is stored whole, and the one call to name is the ordered read: queries:[""] gives the file back in order.
+  // The stub stays the size it is today (main 46924fac, fresh project, no prompt), within 4 B. A bounded Read passes whole.
+  test("[#1480] a whole pi Read with a Windows path: one readable read-back call, stored whole, same stub size", async () => {
+    // A fresh home and project: source ids s1, s2, s3, and dbFile() keeps reading the one project of this describe.
+    const home = mkdtempSync(join(tmpdir(), "cm-1480-"));
+    const cwd = join(home, "repo");
+    mkdirSync(cwd);
+    execFileSync("git", ["init", "-q", cwd]);
+    const own = { HOME: home, USERPROFILE: home, PATH: process.env.PATH };
+    process.env.HOME = home; process.env.USERPROFILE = home; // resolveConfigDir reads the process env (D-M1-T3-5)
+    try {
+      const path = "C:\\Users\\wowbbs\\Desktop\\cm-repro-1480\\edge-4097.txt";
+      const file = Array.from({ length: 400 }, (_, k) => "row " + (k + 1) + " edge payload alpha beta gamma " + "x".repeat(20)).join("\n");
+      // Stub bytes on main 46924fac for these reads (the D-1474-CALL-VERB-1 line with the path query).
+      for (const [n, id, today] of [[4097, "s1", 176], [4835, "s2", 160], [20000, "s3", 179]]) {
+        const text = file.slice(0, n);
+        assert.equal(Buffer.byteLength(text), n);
+        const raw = { type: "tool_result", sessionId: "s-1480-" + n, cwd, toolName: "read", toolCallId: "c" + n, input: { path }, content: text, isError: false };
+        const out = await handleHook("pi", raw, own);
+        assert.equal(out.exitCode, 0);
+        const stub = out.stdout;
+        assert.ok(stub !== "" && Buffer.byteLength(stub) < n, n + ": the whole read is replaced: " + stub);
+        const line = stub.slice(stub.lastIndexOf("\n") + 1);
+        assert.ok(line.startsWith("Cut, " + n + " B"), n + ": the cut cue names the full size: " + line);
+        assert.ok(line.includes("stored whole"), n + ": the line says the file is stored whole: " + line);
+        assert.ok(line.includes('Call ctx_search({queries:[""], source:' + JSON.stringify(id) + "})"), n + ": the one call is the ordered read: " + line);
+        assert.equal(stub.split("ctx_search(").length, 2, n + ": one call in the stub: " + stub);
+        assert.equal(stub.includes("\\\\"), false, n + ": no doubled backslashes: " + stub);
+        assert.ok(Buffer.byteLength(stub) <= today + 4, n + ": stub bytes stay: " + Buffer.byteLength(stub) + " > " + today + " + 4: " + stub);
+      }
+      // Prompt words the file holds (D-HA-GEMINI-HINT-1) take the query; the ordered read stays named in brackets.
+      assert.equal(REPLACE_READ_LINE("s1", 4097, "", "edge"), 'Cut, 4097 B, stored whole. Call ctx_search({queries:["edge"], source:"s1"}) ([""] in order)');
+      assert.equal(REPLACE_READ_LINE("s1", 4097), 'Cut, 4097 B, stored whole. Call ctx_search({queries:[""], source:"s1"}) (in order)');
+      // D-R41-READ-OFFSET-1: a bounded pi Read is the user's own window and passes whole.
+      for (const input of [{ path, offset: 1, limit: 400 }, { path, offset: 120 }, { path, limit: 400 }]) {
+        const raw = { type: "tool_result", sessionId: "s-1480-r", cwd, toolName: "read", toolCallId: "cr", input, content: file, isError: false };
+        assert.deepEqual(await handleHook("pi", raw, own), { stdout: "", exitCode: 0 }, JSON.stringify(input));
+      }
+    } finally {
+      process.env.HOME = root; process.env.USERPROFILE = root;
+      rmTemp(home);
+    }
   });
 
   test("D-CR3-HANDLE-1: a subagent replacement carries the same handle line", async () => {
@@ -1099,7 +1320,8 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.equal(src.length, 1);
     const last = replaced.slice(replaced.lastIndexOf("\n") + 1);
     assert.ok(last.includes(", source:" + JSON.stringify("s" + Number(src[0].id).toString(36)) + "})"), last);
-    assert.ok(last.includes("(" + Buffer.byteLength(text) + " B); queries:[\"\"] is in order."), last);
+    // D-1480-STUB-READ-1 (#1480): a whole Read names the ordered read as its one call.
+    assert.ok(last.startsWith("Cut, " + Buffer.byteLength(text) + " B, stored whole. Call ") && last.includes('ctx_search({queries:[""], source:') && last.includes("}) (in order)"), last);
   });
 
   // D-CC-POINTER-7 (#1342, #1358): the twin names the project dir in its native form (resolve.ts realpathSync.native:
@@ -1132,7 +1354,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.ok(nl > 0, "a body, then the handle line");
     const intent = p.tool_input.description;
     const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
-    assert.equal(replaced.slice(nl + 1), CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) (" + Buffer.byteLength(text) + " B); queries:[\"\"] is in order." + twin);
+    assert.equal(replaced.slice(nl + 1), "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) ([\"\"] in order)" + twin);
     assert.ok(Buffer.byteLength(replaced.slice(0, nl)) > 0 && replaced.slice(0, nl).includes("needle target"), "the selection budget is not 0");
     const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin);
     assert.ok(Buffer.byteLength(replaced) <= bound, Buffer.byteLength(replaced) + " > " + bound);
@@ -1156,7 +1378,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const replaced = replacedText(parsed(await handleHook("claude-code", post, env)).updatedToolOutput);
     assert.ok(replaced.includes('"amount":1234,"priority":true'), replaced);
     assert.ok(replaced.split("\n")[0].includes("{id,region,amount,priority,items,note}"), replaced);
-    const nl = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
+    const nl = replaced.lastIndexOf("\nCut, ");
     assert.ok(Buffer.byteLength(replaced.slice(0, nl)) <= 256, "digest within SHAPE_RETURN_BYTES");
   });
 
@@ -1174,7 +1396,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const out = parsed(await handleHook("claude-code", mainBashPost(bigText(40000), "needle target"), env));
     const replaced = replacedText(out.updatedToolOutput);
     assert.ok(!replaced.startsWith("\n"), JSON.stringify(replaced.slice(0, 40)));
-    assert.equal(replaced.split("\n" + CCP + "ctx_search(").length, 2, "body, newline, one handle line");
+    assert.equal(replaced.split("\nCut, ").length, 2, "body, newline, one handle line");
   });
 
   test("D-R4-BUDGET-1: replaceBudget is 0 when the handle line is longer than the more line plus REPLACE_RETURN_BYTES", async () => {
@@ -2905,6 +3127,24 @@ describe("PRD-v2 section 10: saving on live payload shapes", () => {
     assert.ok(text.includes("ctx_search("));
   });
 
+  // #1450: "pi: skill-load exemption is case-sensitive; hosts registering the skill tool as lowercase `skill` get an
+  // 800 B digest for every skill over 4 KB". A pi host (DSH via pi2dsh) registers `name: "skill"`; the pi adapter maps
+  // it to the canonical Skill (D-1404-SKILL-LOAD-1), so the load reaches the model whole. A bash result still replaces.
+  test("#1450: a pi tool_result of a lowercase `skill` load over the trigger reaches the model whole; bash still replaces", async (t) => {
+    const { repo, big } = sandbox(t);
+    const { handlers, ctx } = await piHandlers(repo);
+    const body = "# Skill: dsh-pre-push-checks\n" + big;
+    assert.ok(Buffer.byteLength(body) > REPLACE_TRIGGER_BYTES);
+    const input = { name: "dsh-pre-push-checks" };
+    const skill = await handlers.tool_result({ type: "tool_result", toolCallId: "c1450s", toolName: "skill", input,
+      content: [{ type: "text", text: body }], isError: false, details: undefined }, ctx);
+    assert.equal(skill, undefined, "the skill body is left as the host made it");
+    const shell = await handlers.tool_result({ type: "tool_result", toolCallId: "c1450b", toolName: "bash", input: { command: "cat skill.md" },
+      content: [{ type: "text", text: body }], isError: false, details: undefined }, ctx);
+    assert.ok(shell !== undefined && shell.content[0].text.includes("ctx_search("), "a bash output of the same size still gets the pointer");
+    assert.ok(Buffer.byteLength(shell.content[0].text) < Buffer.byteLength(body) / 2, "savings stay: bash output shrinks");
+  });
+
   // D-R41-READ-OFFSET-1 (#1314): every replace host's own bounded read reaches the model whole. Payloads: pi 1.4.0 read
   // {path, offset, limit}; gemini-cli 0.65.0 read_file {file_path, offset, limit}; copilot-cli view {path, view_range}.
   test("pi tool_result of a bounded `read` (offset/limit) is not replaced (#1314)", async (t) => {
@@ -3088,7 +3328,7 @@ describe("PRD-v2 section 10: saving on live payload shapes", () => {
       tool_input: { command: "cat logs/app.log" }, tool_response: { llmContent: big, returnDisplay: big } }, env);
     const reason = JSON.parse(out.stdout).reason;
     const hl = reason.slice(reason.lastIndexOf("\n") + 1);
-    assert.ok(hl.startsWith("mcp_context-mode_ctx_search({queries:["), hl);
+    assert.ok(hl.startsWith("Cut, ") && hl.includes(" B. Call mcp_context-mode_ctx_search({queries:["), hl);
     const queries = JSON.parse(hl.slice(hl.indexOf("queries:") + 8, hl.indexOf("], source:") + 1));
     const source = JSON.parse(hl.slice(hl.indexOf("source:") + 7, hl.indexOf("})")));
     const project = resolveProject("gemini", { env, argv: [], cwd: repo });
@@ -3351,8 +3591,8 @@ describe("PRD-v2 section 10: host tool names in hook output", () => {
   test("REPLACE_HANDLE_LINE and renderState take the host prefix; the intent is never rewritten", () => {
     const p = "mcp_context-mode_";
     const line = REPLACE_HANDLE_LINE("grep ctx_search notes", "s1", 9, p);
-    assert.equal(line, p + 'ctx_search({queries:["grep ctx_search notes"], source:"s1"}) (9 B); queries:[""] is in order.');
-    assert.equal(REPLACE_HANDLE_LINE("q", "s1", 9), 'ctx_search({queries:["q"], source:"s1"}) (9 B); queries:[""] is in order.');
+    assert.equal(line, "Cut, 9 B. Call " + p + 'ctx_search({queries:["grep ctx_search notes"], source:"s1"}) ([""] in order)');
+    assert.equal(REPLACE_HANDLE_LINE("q", "s1", 9), 'Cut, 9 B. Call ctx_search({queries:["q"], source:"s1"}) ([""] in order)');
     const rows = [{
       seq: 1, session_id: "s1", worktree: "/w", agent: "gemini", kind: "prompt", tool: null, key: null, path: null, ok: 1,
       exit_code: null, bytes: 0, body: "fix the login test", turn: 1, sandbox_bytes: 0, returned_bytes: 0, created_at: 0, accessed_at: 0,
@@ -3492,8 +3732,11 @@ describe("PRD-v2 section 10: usage rows", () => {
   });
 
   test("[M5] usage/no-project-fails-open-with-no-row", async () => {
-    const out = await handleHook("opencode", { type: "step-finish", sessionID: "s-usage-4", turn: 1 }, env);
+    const { label, stderr, ...out } = await handleHook("opencode", { type: "step-finish", sessionID: "s-usage-4", turn: 1 }, env);
     assert.deepEqual(out, { stdout: "", exitCode: 0 });
+    // D-1477-INPROC-STDERR-1: in process, the failure line rides on the output for the host channel, not on process.stderr.
+    assert.equal(label, "NO_PROJECT");
+    assert.ok(stderr.startsWith("hooks: no project: NO_PROJECT"), stderr);
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(costRows("s-usage-4").length, 0);
   });

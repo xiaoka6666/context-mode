@@ -322,6 +322,27 @@ describe("ADR-0007 call shape on every host", () => {
     assert.match(text, /Correct call: ctx_execute\(\{language:"[a-z]+",code:"echo repro-1438"\}\)$/);
   });
 
+  // #1472 (Pi on win32, Bun host): the language schema is anyOf[enum, string] (A9), so Pi's own check passes any
+  // string and the value reaches execute. An unknown value that is no program on PATH gets one line that names it
+  // and the five supported ids, never the NO_RUNTIME text of a missing supported runtime.
+  for (const language of ["hook*error*", "D:\nodejs\node.exe"]) {
+    test(`#1472 Pi ctx_execute language ${JSON.stringify(language)}: Pi passes it and the thrown line names the value and the supported ids`, async () => {
+      const pi = await fakePi();
+      const tool = pi.get("ctx_execute");
+      assert.equal(await piHostRefusal(tool, { language, code: "echo 1" }), "VALID", "A9: the schema takes any string");
+      await assert.rejects(
+        () => tool.execute("c1", { language, code: "echo 1" }),
+        (err) => {
+          assert.ok(oneLine(err.message), JSON.stringify(err.message));
+          assert.ok(err.message.includes(JSON.stringify(language)), err.message);
+          for (const id of ["shell", "powershell", "javascript", "typescript", "python"]) assert.ok(err.message.includes(id), id + ": " + err.message);
+          assert.ok(!err.message.includes("runtime on PATH. Fix: install it"), err.message);
+          return true;
+        },
+      );
+    });
+  }
+
   test("#1438 checkCall ctx_execute {code} only: the corrected call is a copy of the caller's args plus language", () => {
     const out = checkCall(TOOLS.find((t) => t.name === "ctx_execute"), { code: "echo repro-1438" });
     assert.equal(out.ok, false);
@@ -673,6 +694,74 @@ describe("ADR-0007 call shape on every host", () => {
     const r = await client.request("tools/call", { name: "ctx_index", arguments: { path: "application.log" } });
     assert.notEqual(r.isError, true, r.content[0].text);
     await client.close();
+  });
+
+  // #1458 (Zed, macOS, 2.2.7): Zed is in UNSUPPORTED_HOSTS (no hooks), and D-UNSUPPORTED-HOSTS-1 tells it "The MCP server
+  // runs here". Zed's context_servers entry from v1 (#869) is `{ "command": "context-mode", "args": [] }`: the bare bin,
+  // stdin a pipe, no --agent. v1.0.169 started the MCP server there; the project is the folder Zed spawns the server in.
+  const zedHello = (client) => client.request("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "Zed", version: "0.214.7" } });
+  const zedRun = async (client) => {
+    await zedHello(client);
+    client.notify("notifications/initialized");
+    return client.request("tools/call", { name: "ctx_execute", arguments: { language: "javascript", code: "console.log('zed-1458-ok')" } });
+  };
+
+  test("#1458 zed: bare `context-mode` (args []) with a piped stdin answers initialize and runs ctx_execute", { timeout: 30000 }, async (t) => {
+    const client = spawnBundle(join(bundleDir, "cli.mjs"), { HOME: root, USERPROFILE: root, PATH: process.env.PATH ?? "" }, [], { cwd: repo });
+    t.after(() => client.kill());
+    const r = await Promise.race([zedRun(client), new Promise((_, rej) => setTimeout(() => rej(new Error("no JSON-RPC answer: bare context-mode printed help")), 10000))]);
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.ok(r.content[0].text.includes("zed-1458-ok"), r.content[0].text);
+    await client.close();
+  });
+
+  test("#1458 zed: `context-mode server` with no --agent uses the spawn folder as the project, so ctx_execute answers", { timeout: 30000 }, async (t) => {
+    const client = spawnBundle(join(bundleDir, "server.mjs"), { HOME: root, USERPROFILE: root, PATH: process.env.PATH ?? "" }, [], { cwd: repo });
+    t.after(() => client.kill());
+    const r = await zedRun(client);
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.ok(r.content[0].text.includes("zed-1458-ok"), r.content[0].text);
+    await client.close();
+  });
+
+  // D-WIN-EXIT-1 (CI runs 48820781929, 48527793063: "bundle did not exit in 2000ms" on windows-latest). The trace of all 31
+  // red probe runs: stdin EOF, then shutdown's closeDb ran PRAGMA wal_checkpoint(PASSIVE) and the last-connection close,
+  // each a sync fsync on the main thread; a throttled runner disk took 0.38-4.9 s, past GP9 "exit < 2 s"
+  // (EXIT_SIGTERM_MS). The preload stands in for that disk on every OS: after stdin EOF each node:sqlite call sleeps
+  // 3 s. A FULL-synced WAL is durable, so the exit path does no SQLite work and the next open replays the WAL.
+  test("[D-WIN-EXIT-1] GP9: after stdin EOF the server does no SQLite work, so a 3 s disk still exits in 2 s; the next open reads the row", { timeout: 60000 }, async (t) => {
+    const work = join(root, "win-exit");
+    mkdirSync(work);
+    execFileSync("git", ["init", "-q", work]);
+    const preload = join(root, "slow-disk-after-eof.mjs");
+    writeFileSync(preload, [
+      "import { DatabaseSync, StatementSync } from 'node:sqlite';",
+      "let eof = false;",
+      "process.stdin.prependOnceListener('end', () => { eof = true; });",
+      "const nap = new Int32Array(new SharedArrayBuffer(4));",
+      "const slow = (fn) => function (...a) { if (eof) Atomics.wait(nap, 0, 0, 3000); return fn.apply(this, a); };",
+      "for (const k of ['exec', 'close', 'prepare']) DatabaseSync.prototype[k] = slow(DatabaseSync.prototype[k]);",
+      "for (const k of ['run', 'get', 'all']) StatementSync.prototype[k] = slow(StatementSync.prototype[k]);",
+    ].join("\n"));
+    const env = { HOME: root, USERPROFILE: root, NODE_OPTIONS: "--import=" + pathToFileURL(preload).href };
+    const projects = join(root, ".context-mode", "projects");
+    const had = existsSync(projects) ? readdirSync(projects) : [];
+    const client = spawnBundle(join(bundleDir, "server.mjs"), env, ["--agent", "opencode"], { cwd: work });
+    t.after(() => client.kill());
+    await client.request("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "win-exit", version: "0" } });
+    const r = await client.request("tools/call", { name: "ctx_index", arguments: { content: "WIN_EXIT_CANARY value=1457", source: "win-exit" } });
+    assert.notEqual(r.isError, true, r.content[0].text);
+    await client.close(); // throws "bundle did not exit in 2000ms" when the exit path waits on the disk
+    const key = readdirSync(projects).filter((d) => !had.includes(d));
+    assert.equal(key.length, 1, key.join(","));
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(join(projects, key[0], "context.db"));
+    try {
+      const row = db.prepare("SELECT count(*) AS n FROM events WHERE tool = 'ctx_index'").get();
+      assert.equal(row.n, 1, "the journal row of the call survives the exit (WAL replay)");
+    } finally {
+      db.close();
+    }
   });
 
   // D-ORPHAN-WAL-1 (tester, published next.34): "With the main DB deliberately removed and WAL left, doctor just repeats

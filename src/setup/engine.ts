@@ -3,9 +3,9 @@
 // Owner decisions D3 (hook overhead budget) and D4 (v1 forms replaced by the absolute form).
 import { geminiSettingsGate } from "./gemini-gate.ts";
 import { zcodeConfigGate } from "./zcode-gate.ts";
-import { piSettingsGate } from "./pi-gate.ts";
+import { piInstalledIn, piSettingsGate, piUserSettings } from "./pi-gate.ts";
 import { vscodeSettingsGate } from "./vscode-gate.ts";
-import { qwenHooksOff } from "./qwen-gate.ts";
+import { qwenHooksOff, qwenLinkGone, qwenUserDir } from "./qwen-gate.ts";
 import { CODEX_TRUST_PATH, CODEX_UNTRUSTED_FIX, codexTrustEntries, listPluginHooks, pluginTrustEntries, untrustedPluginHooksDetail } from "./codex-trust.ts";
 import type { PluginHook } from "./codex-trust.ts";
 import { listCopilotHooks } from "./copilot-hooks.ts";
@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { claudeDirOf, codexDirOf, codexPluginHomeOf, copilotDirOf, dataRootOf, geminiDirOf, kiroDirOf, opencodeDirOf } from "../core/project/config-dir.ts";
-import { AGENT_HOME_DIR, D2_NODE_DETAIL, D2_NODE_FIX, D2_SQLITE_DETAIL, D2_SQLITE_FIX, DB_FILE_NAME, MCP_ENV_FIELD, MCP_ENV_VARS_FIELD, MCP_TOOLS_FIELD, OPENCLAW_PLUGIN_MANIFEST, SETUP_MANIFEST_FILE, NATIVE_INSTALL, OPENCODE_CONFIG_FILES, OPENCODE_PLUGIN_KEY, OPENCODE_PLUGINS_KEY, OPENCODE_PLUGIN_PATH, PROJECTS_DIR_NAME, SERVER_KEY, TOOL_ORDER, UPGRADE_KEEP_ASIDE_REASONS, UPGRADE_REPORT_ONLY_REASONS } from "../core/contracts/constants.ts";
+import { AGENT_HOME_DIR, D2_NODE_DETAIL, D2_NODE_FIX, D2_SQLITE_DETAIL, D2_SQLITE_FIX, DB_FILE_NAME, HOST_SEP_TOKEN, MCP_ENV_FIELD, MCP_ENV_VARS_FIELD, MCP_TOOLS_FIELD, NATIVE_INSTALL, OPENCLAW_PLUGIN_MANIFEST, OPENCODE_CONFIG_FILES, OPENCODE_PLUGIN_KEY, OPENCODE_PLUGINS_KEY, OPENCODE_PLUGIN_PATH, PROJECTS_DIR_NAME, SERVER_KEY, SETUP_MANIFEST_FILE, TOOL_ORDER, UPGRADE_KEEP_ASIDE_REASONS, UPGRADE_REPORT_ONLY_REASONS } from "../core/contracts/constants.ts";
 import { CtxError, formatError } from "../core/contracts/errors.ts";
 import { nodeTooOld } from "../core/hooks/fallback.ts";
 import { ADAPTERS, getAdapter } from "../adapters/table.ts";
@@ -157,7 +157,11 @@ function p95(xs: number[]): number {
 }
 
 // The agent id is not repeated here: the CLI lines already start with it (`FAIL <id>: <reason>. Fix: ...`).
-function parseFail(_row: CheckRow, file: string): string { return `${file} does not parse; left as is. Fix the file, then re-run setup`; }
+// #1468: the parser's own line, column and reason go in the line, so the user finds the spot without a TOML/JSON tool.
+function parseFail(_row: CheckRow, file: string, cause?: unknown): string {
+  const detail = cause instanceof CtxError ? cause.vars.detail : cause instanceof SyntaxError ? cause.message : undefined;
+  return `${file} does not parse${detail === undefined ? "" : ` (${detail})`}; left as is. Fix the file, then re-run setup`;
+}
 
 // ---------- plan ----------
 
@@ -172,7 +176,7 @@ function planHookFile(row: CheckRow, hf: HookFile): FileEdit | undefined {
   const before = readOr(hf.file);
   if (before === undefined) return undefined;
   let doc: unknown;
-  try { doc = JSON.parse(before); } catch { throw new Error(parseFail(row, hf.file)); }
+  try { doc = JSON.parse(before); } catch (e) { throw new Error(parseFail(row, hf.file, e)); }
   if (!isObj(doc) || !isObj(doc.hooks)) return undefined;
   const changes: Change[] = [];
   const want = hookCommandString(row);
@@ -207,11 +211,14 @@ function planHookFile(row: CheckRow, hf: HookFile): FileEdit | undefined {
 // marker is `hook.mjs` (after a path separator or a quote) then `--agent <id>` and the end of the string. A node upgrade,
 // C:\\ vs c:\\, an 8.3 short name or an nvm-windows switch changes the paths before the marker; the marker stays.
 // String search only (rule: no regex as a mechanism). A leading `& ` (the PowerShell field) is before the marker.
+// #1468 (D-GEMINI-SEP-TOKEN-1): the npm-layout Gemini extension names `${extensionPath}${/}hook.mjs`; the host's
+// `${/}` separator token counts as a path separator too, as in doctor-config (HOOK_SCRIPT_SEPS).
 const MARK_LEFT = ["/", "\\", '"'];
 export function isOwnHookCommand(cmd: unknown, agent: string): boolean {
   if (typeof cmd !== "string") return false;
   const at = cmd.lastIndexOf(HOOK_BUNDLE);
-  if (at <= 0 || !MARK_LEFT.includes(cmd[at - 1])) return false;
+  if (at <= 0) return false;
+  if (!MARK_LEFT.includes(cmd[at - 1]) && !cmd.startsWith(HOST_SEP_TOKEN, at - HOST_SEP_TOKEN.length)) return false;
   let tail = cmd.slice(at + HOOK_BUNDLE.length);
   if (tail.startsWith('"')) tail = tail.slice(1);
   return tail.trim() === `${AGENT_FLAG} ${agent}`;
@@ -247,11 +254,11 @@ function planJsonKeys(row: CheckRow, edits: FileEdit[], file: string, format: Ho
   const text = prior ? prior.after : readOr(file);
   let doc: unknown = {};
   // D-WIN-JSONC-1: the host's own format (OpenCode reads opencode.json as JSONC), read by the one shared host-config parser.
-  if (text !== undefined && text.trim() !== "") { try { doc = parseHostConfig(row.id, file, text, format); } catch { throw new Error(parseFail(row, file)); } }
+  if (text !== undefined && text.trim() !== "") { try { doc = parseHostConfig(row.id, file, text, format); } catch (e) { throw new Error(parseFail(row, file, e)); } }
   if (!isObj(doc)) throw new Error(parseFail(row, file));
   let res;
   try { res = editHostConfigText(row.id, file, text ?? "", format, want(doc)); }
-  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, file)); throw e; }
+  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, file, e)); throw e; }
   if (!res.edits.length) return;
   const changes = res.edits.map((e) => ({ file, ...e }));
   if (prior) { prior.after = res.text; prior.changes.push(...changes); }
@@ -269,7 +276,7 @@ function planCodexTrust(row: CheckRow, edits: FileEdit[], hooksFile: string, fil
   const text = prior ? prior.after : readOr(file);
   let res;
   try { res = editHostConfigText(row.id, file, text ?? "", "toml", want); }
-  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, file)); throw e; }
+  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, file, e)); throw e; }
   if (!res.edits.length) return;
   const changes = res.edits.map((e) => ({ file, ...e }));
   if (prior) { prior.after = res.text; prior.changes.push(...changes); }
@@ -413,7 +420,7 @@ function planRow(row: CheckRow, listed: boolean, stale: boolean, env: SetupConte
     const before = readOr(c.file);
     let res;
     try { res = editHostConfigText(row.id, c.file, before ?? "", c.format, ownConfigEdits(row, c, before ?? "")); }
-    catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, c.file)); throw e; }
+    catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, c.file, e)); throw e; }
     if (res.edits.length) edits.push({ file: c.file, before, after: res.text, changes: res.edits.map((e) => ({ file: c.file, ...e })) });
   }
   for (const hf of row.hookFiles) { const e = planHookFile(row, hf); if (e) edits.push(e); }
@@ -429,8 +436,8 @@ function planRow(row: CheckRow, listed: boolean, stale: boolean, env: SetupConte
 
 // ---------- verify ----------
 
-function listCheck(row: CheckRow, env: SetupContext["env"]): Check | undefined {
-  const ls = listState(row, env);
+function listCheck(row: CheckRow, ctx: SetupContext): Check | undefined {
+  const ls = listState(row, ctx);
   return ls.noList ? undefined : ls.check;
 }
 
@@ -512,6 +519,14 @@ const HOST_BROKEN: Partial<Record<string, readonly { text: string; prefix: strin
     { text: "no platform package found", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @github/copilot" },
     { text: "GitHub Copilot CLI was not found", prefix: "copilot not installed: run ", fix: "npm install -g @github/copilot" },
   ],
+  // #1467 D-1467-OMP-BUN-1: OMP 19.4.9 checks its Bun runtime before any command (plugin list, --version, plugin install):
+  // "error: Bun runtime must be >= 1.4.4 (found v1.3.12). Please upgrade: bun upgrade", exit 1, nothing written.
+  omp: [{ text: "Bun runtime must be", prefix: "omp needs a newer Bun: run ", fix: "bun upgrade" }],
+  // #1475 D-1475-HOST-NO-START-1: Node stops each launcher before the host runs. @openai/codex bin/codex.js throws
+  // "Missing optional dependency @openai/codex-<platform>. Reinstall Codex: <pm> install -g @openai/codex@latest" when its
+  // platform package is gone; npm's gemini shim runs a @google/gemini-cli bundle/gemini.js that is gone (MODULE_NOT_FOUND).
+  codex: [{ text: "Missing optional dependency @openai/codex", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @openai/codex@latest" }],
+  gemini: [{ text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @google/gemini-cli@latest" }],
 };
 function hostBroken(bin: string, out: string): string | undefined {
   const b = HOST_BROKEN[bin]?.find((e) => out.includes(e.text));
@@ -522,6 +537,21 @@ function hostBroken(bin: string, out: string): string | undefined {
 
 /** D-1413-CODEX-LIST-1 (#1413), codex-rs/cli/src/mcp_cmd.rs run_get: `codex mcp get <name> --json` prints the server
  *  object ({ name, enabled, transport, ... }), or exits 1 with "Error: No MCP server named '<name>' found." on stderr. */
+/** #1467 D-1467-INSTALL-EXIT-1: the install failure names what the host said (stderr, else its first stdout line, else
+ *  "no output"), then the host file setup ran and its --version line, so a report shows which host gave the exit. */
+function installExitLine(bin: string, file: string | undefined, args: string[], r: ReturnType<typeof spawnSync>, env: SetupContext["env"]): string {
+  const said = `${r.stderr}`.trim() || `${r.stdout}`.trim().split("\n")[0] || "no output";
+  const v = runBin(bin, ["--version"], env);
+  const version = v.status === 0 ? `${v.stdout}`.trim().split("\n")[0] : "";
+  return `${bin} ${args.join(" ")} exited ${r.status}: ${said} (${[file ?? bin, version].filter(Boolean).join(" ")})`;
+}
+
+/** D-1467-QWEN-LINK-GONE-1: the qwen link to a source dir with no qwen-extension.json, as a reason and the steps that clear it. */
+function qwenGone(row: CheckRow, ctx: SetupContext): { reason: string; fix: string } | undefined {
+  const g = row.id === "qwen" ? qwenLinkGone(ctx.env, ctx.home, SERVER_KEY, ctx.pkgDir) : undefined;
+  return g && { reason: `qwen keeps a link to ${g.source} (${g.file}); qwen needs ${path.join(g.source, "qwen-extension.json")} there to remove it`, fix: g.fix };
+}
+
 function codexGetCheck(what: string, r: ReturnType<typeof spawnSync>): Check {
   let doc: unknown;
   try { doc = JSON.parse(`${r.stdout}`); } catch { doc = undefined; }
@@ -543,21 +573,35 @@ function extensionListAnswered(out: string): boolean {
   });
 }
 
-const GEMINI_INSTALL_META = ".gemini-extension-install.json";
-/** #1428 D-1428-GEMINI-LINK-LIST-1: `gemini extensions link <pkgDir>` writes <gemini dir>/extensions/<name>/
- *  .gemini-extension-install.json { source: <pkgDir>, type: "link" }. With no list answer, that file and the package hook
- *  file show what gemini loads. */
-function linkedExtension(row: CheckRow, ctx: SetupContext): Check {
-  const file = path.join(geminiDirOf(ctx.env, ctx.home), "extensions", SERVER_KEY, GEMINI_INSTALL_META);
+/** #1428 D-1428-GEMINI-LINK-LIST-1, r129: `gemini|qwen extensions link <pkgDir>` writes <host dir>/extensions/<name>/
+ *  .<host>-extension-install.json { source: <pkgDir>, type: "link" }. manifest: D-1467-QWEN-LINK-GONE-1, qwen loads a link
+ *  only while its source holds qwen-extension.json. */
+interface ExtensionRecord { dir: string; file: string; manifest?: string }
+function extensionRecord(id: string, env: SetupContext["env"], home: string): ExtensionRecord | undefined {
+  const at = (root: string, meta: string, manifest?: string): ExtensionRecord => {
+    const dir = path.join(root, "extensions", SERVER_KEY);
+    return { dir, file: path.join(dir, meta), manifest };
+  };
+  if (id === "gemini") return at(geminiDirOf(env, home), ".gemini-extension-install.json");
+  return id === "qwen" ? at(qwenUserDir(env, home), ".qwen-extension-install.json", "qwen-extension.json") : undefined;
+}
+/** The record links the extension to this package dir (and the dir holds the host manifest where the host needs it). */
+function linksHere(rec: ExtensionRecord, pkgDir: string): boolean {
   let doc: unknown;
-  try { doc = JSON.parse(readOr(file) ?? ""); } catch { doc = undefined; }
-  const linked = isObj(doc) && doc.type === "link" && typeof doc.source === "string" && path.resolve(doc.source) === path.resolve(ctx.pkgDir);
-  if (!linked) return { name: "hook-registered", ok: false, detail: `${file} does not link ${ctx.pkgDir}; run: ${NATIVE_INSTALL.gemini[0]}` };
+  try { doc = JSON.parse(readOr(rec.file) ?? ""); } catch { return false; }
+  return isObj(doc) && doc.type === "link" && typeof doc.source === "string" && path.resolve(doc.source) === path.resolve(pkgDir)
+    && (rec.manifest === undefined || existsSync(path.join(pkgDir, rec.manifest)));
+}
+/** With no list answer, the link record and the package hook file show what the host loads. */
+function linkedExtension(row: CheckRow, ctx: SetupContext): Check {
+  const rec = extensionRecord(row.id, ctx.env, ctx.home);
+  if (!rec || !linksHere(rec, ctx.pkgDir)) return { name: "hook-registered", ok: false, detail: `${rec?.file ?? row.id} does not link ${ctx.pkgDir}; run: ${NATIVE_INSTALL[row.id]?.[0]}` };
   const n = row.nativePlugin;
   return n ? diskHookCheck(row, n, ctx.pkgDir) : { name: "hook-registered", ok: true };
 }
 /** One run of the host list command (claude plugin list takes ~1.8 s): the list check and the plugin status share it. */
-function listState(row: CheckRow, env: SetupContext["env"]): ListState {
+function listState(row: CheckRow, ctx: SetupContext): ListState {
+  const env = ctx.env;
   const l = row.listCommand;
   if (!l || !hostBin(l.bin, env).file) return { status: undefined };
   if (row.id === "opencode") {
@@ -568,11 +612,33 @@ function listState(row: CheckRow, env: SetupContext["env"]): ListState {
   const what = `${l.bin} ${l.args.join(" ")}`;
   // D-1413-CODEX-LIST-1: a list killed at the budget says nothing about our entry; the detail names the timeout.
   if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
-    return { check: { name: "list", ok: false, detail: `${what} did not answer in ${VERIFY_TIMEOUT_MS / 1000} s (${r.signal ?? "timeout"}); run it in a terminal` }, status: undefined };
+    const late = `${what} did not answer in ${VERIFY_TIMEOUT_MS / 1000} s (${r.signal ?? "timeout"})`;
+    // #1476 D-1476-PI-LIST-DISK-1 (as D-1428-GEMINI-LINK-LIST-1): pi resolves every user package before it lists (a network
+    // install on a first run), so the list can miss the budget. The packages[] entry `pi install` wrote (D-R38-PI-D3-1) is
+    // what pi loads: with it the list check is a WARN that names the timeout and the file; without it the check stays red.
+    if (row.id === "pi") {
+      const file = piInstalledIn(env, ctx.home, ctx.pkgDir, process.cwd());
+      return { check: file
+        ? { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the packages[] entry in ${file} on disk` }
+        : { name: "list", ok: false, detail: `${late}, and ${piUserSettings(env, ctx.home)} does not list context-mode; run it in a terminal` }, status: undefined };
+    }
+    // r129 (as #1476): a loaded runner kept qwen's list (about 1 s) past the budget. The link record `qwen extensions link`
+    // wrote is what qwen loads: with it the list check is a WARN that names the timeout and the file, and hook-registered
+    // reads the package hook file (noList, D-1428-GEMINI-LINK-LIST-1); without it the check stays red.
+    const rec = row.id === "qwen" ? extensionRecord(row.id, env, ctx.home) : undefined;
+    if (rec) {
+      return linksHere(rec, ctx.pkgDir)
+        ? { check: { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the link in ${rec.file} on disk` }, status: undefined, noList: true }
+        : { check: { name: "list", ok: false, detail: `${late}, and ${rec.file} does not link ${ctx.pkgDir}; run it in a terminal` }, status: undefined };
+    }
+    return { check: { name: "list", ok: false, detail: `${late}; run it in a terminal` }, status: undefined };
   }
-  if (l.reader === "codex-mcp-get") return { check: codexGetCheck(what, r), status: undefined };
   // Gemini 0.65.0 writes the list to stderr (D-INST-2), so both streams count.
   const out = `${r.stdout}${r.stderr}`;
+  // #1475 D-1475-HOST-NO-START-1: a host that cannot start found nothing; its own cause line and fix are the answer.
+  const broken = r.status === 0 ? undefined : hostBroken(l.bin, out);
+  if (broken) return { check: { name: "list", ok: false, detail: broken }, status: undefined, broken };
+  if (l.reader === "codex-mcp-get") return { check: codexGetCheck(what, r), status: undefined };
   // #1428 D-1428-GEMINI-LINK-LIST-1 (as D-1386-OC-LIST-EXIT-1): no list says nothing about our entry. The list check is a
   // WARN that quotes gemini's own lines; hook-registered reads the link on disk. A list without our entry stays red.
   // An exit-0 answer that names context-mode stays a list hit, as before #1428.
@@ -582,7 +648,7 @@ function listState(row: CheckRow, env: SetupContext["env"]): ListState {
   }
   const ok = r.status === 0 && out.includes("context-mode");
   const check: Check = { name: "list", ok, detail: ok ? undefined : `${what} does not list context-mode` };
-  return { check, status: r.status === 0 ? statusOf(row, `${r.stdout}`) : undefined, broken: r.status === 0 ? undefined : hostBroken(l.bin, out) };
+  return { check, status: r.status === 0 ? statusOf(row, `${r.stdout}`) : undefined };
 }
 
 
@@ -991,10 +1057,10 @@ function diskHookCheck(row: CheckRow, n: NativePlugin, dir: string): Check {
   const name = "hook-registered";
   const file = path.join(dir, n.hooksVia);
   const text = readOr(file);
-  if (text === undefined) return { name, ok: false, detail: `${file} is missing; run: ${NATIVE_INSTALL.gemini[0]}` };
+  if (text === undefined) return { name, ok: false, detail: `${file} is missing; run: ${NATIVE_INSTALL[row.id]?.[0]}` };
   let doc: unknown;
-  try { doc = JSON.parse(text); } catch { return { name, ok: false, detail: `${file} is not valid JSON; run: ${NATIVE_INSTALL.gemini[0]}` }; }
-  return holdsOwn(doc, row.id) ? { name, ok: true } : { name, ok: false, detail: `${file} holds no ${AGENT_FLAG} ${row.id} hook; run: ${NATIVE_INSTALL.gemini[0]}` };
+  try { doc = JSON.parse(text); } catch { return { name, ok: false, detail: `${file} is not valid JSON; run: ${NATIVE_INSTALL[row.id]?.[0]}` }; }
+  return holdsOwn(doc, row.id) ? { name, ok: true } : { name, ok: false, detail: `${file} holds no ${AGENT_FLAG} ${row.id} hook; run: ${NATIVE_INSTALL[row.id]?.[0]}` };
 }
 
 /** #1378 D-1378-GEMINI-DISK-1: the row as the extension on disk runs it (server and hook bundles under plugins/claude-code). */
@@ -1008,7 +1074,7 @@ function diskRow(row: CheckRow, n: NativePlugin, dir: string): CheckRow {
 }
 
 /** The host's own install as its list command shows it (undefined: not listed in that form, setup owns the agent). */
-function nativeState(row: CheckRow, env: SetupContext["env"], home: string): NativeStatus {
+function nativeState(row: CheckRow, env: SetupContext["env"], home: string, pkgDir: string): NativeStatus {
   const none: NativeStatus = { state: undefined, workspaceOff: false };
   const n = row.nativePlugin;
   if (!n || !hostBin(n.bin, env).file) return none;
@@ -1021,6 +1087,10 @@ function nativeState(row: CheckRow, env: SetupContext["env"], home: string): Nat
   }
   // D-1427-CODEX-PLUGIN-SCOPE-1: a list killed at the budget said nothing; the setup-path fallback would hide the timeout.
   if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
+    // r129: an extension host keeps each extension in <host dir>/extensions/<name>. With no such dir, or our own link there,
+    // there is no native install to hide: the setup path links or verifies it, and its list check names the timeout.
+    const rec = n.format === "extension" ? extensionRecord(row.id, env, home) : undefined;
+    if (rec && (!existsSync(rec.dir) || linksHere(rec, pkgDir))) return none;
     return { ...none, stopped: `${[n.bin, ...n.args].join(" ")} did not answer in ${VERIFY_TIMEOUT_MS / 1000} s (${r.signal ?? "timeout"}); run it in a terminal` };
   }
   if (n.format === "extension") {
@@ -1049,7 +1119,7 @@ function nativeRow(row: CheckRow, n: NativePlugin): CheckRow {
  *  disabled extension is a FAIL that names the host's enable command: setup cannot link over it (D-NI-EXT-DOCTOR-1). */
 async function nativeResult(row: CheckRow, ctx: SetupContext, apply?: { run: Run; dryRun: boolean }): Promise<AgentResult | undefined> {
   const n = row.nativePlugin;
-  const { state, workspaceOff, hookGate, stopped, disk } = nativeState(row, ctx.env, ctx.home);
+  const { state, workspaceOff, hookGate, stopped, disk } = nativeState(row, ctx.env, ctx.home, ctx.pkgDir);
   const bin = n ? hostBin(n.bin, ctx.env).file : undefined;
   if (stopped) return { id: row.id, status: "FAIL", v1: [], changes: [], checks: [], bin, reason: stopped };
   if (n?.format === "codex-json" && !bin && codexPluginHomeOf(ctx.pkgDir) !== null) return codexCacheResult(row, ctx, apply);
@@ -1097,7 +1167,7 @@ function codexCacheEdits(row: CheckRow, found: string[]): FileEdit[] {
   const text = c ? readOr(c.file) : undefined;
   if (c && text !== undefined) {
     let cur: unknown;
-    try { cur = hostConfigValueAt(parseHostConfig(row.id, c.file, text, c.format), c.key); } catch { throw new Error(parseFail(row, c.file)); }
+    try { cur = hostConfigValueAt(parseHostConfig(row.id, c.file, text, c.format), c.key); } catch (e) { throw new Error(parseFail(row, c.file, e)); }
     if (cur !== undefined) {
       const res = editHostConfigText(row.id, c.file, text, c.format, [[c.key, undefined]]);
       const run = isObj(cur) ? [cur.command, ...(Array.isArray(cur.args) ? cur.args : [])].filter((x) => typeof x === "string").join(" ") : "";
@@ -1167,7 +1237,7 @@ function trustPluginHooks(row: CheckRow, ctx: SetupContext, apply: { run: Run; d
   const text = readOr(file);
   let edit;
   try { edit = editHostConfigText(row.id, file, text ?? "", "toml", pluginTrustEntries(hooks, text ? parseHostConfig(row.id, file, text, "toml") : undefined)); }
-  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, file)); throw e; }
+  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, file, e)); throw e; }
   if (!edit.edits.length) return [];
   if (!apply.dryRun) {
     assertWritable(row, file);
@@ -1233,14 +1303,14 @@ async function enableCopilotHooks(row: CheckRow, ctx: SetupContext, run: Run): P
   if (!keys.length) return [];
   const text = readOr(settings);
   let doc: unknown = {};
-  if (text !== undefined && text.trim() !== "") { try { doc = parseHostConfig(row.id, settings, text, "jsonc"); } catch { throw new Error(parseFail(row, settings)); } }
+  if (text !== undefined && text.trim() !== "") { try { doc = parseHostConfig(row.id, settings, text, "jsonc"); } catch (e) { throw new Error(parseFail(row, settings, e)); } }
   if (!isObjSetup(doc)) throw new Error(parseFail(row, settings));
   const cur = Array.isArray(doc.disabledHooks) ? doc.disabledHooks : [];
   const next = cur.filter((k) => !keys.includes(k as string));
   if (next.length === cur.length) return [];
   let edit;
   try { edit = editHostConfigText(row.id, settings, text ?? "", "jsonc", [[["disabledHooks"], next]]); }
-  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, settings)); throw e; }
+  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, settings, e)); throw e; }
   assertWritable(row, settings);
   makeCopilotDirs([settings], ctx);
   const raw = readRaw(settings);
@@ -1251,12 +1321,12 @@ async function enableCopilotHooks(row: CheckRow, ctx: SetupContext, run: Run): P
 const isObjSetup = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** D-OMP-DOCTOR-PERF-1: one doctor call reads the host list at most once; plan and verify share it. Never kept past the call. */
-function listOnce(row: CheckRow, env: SetupContext["env"]): () => ListState {
+function listOnce(row: CheckRow, ctx: SetupContext): () => ListState {
   let ls: ListState | undefined;
-  return () => (ls ??= listState(row, env));
+  return () => (ls ??= listState(row, ctx));
 }
 
-async function verifyRow(row: CheckRow, ctx: SetupContext, list: () => ListState = () => listState(row, ctx.env)): Promise<Check[]> {
+async function verifyRow(row: CheckRow, ctx: SetupContext, list: () => ListState = () => listState(row, ctx)): Promise<Check[]> {
   const env = ctx.env;
   const checks: Check[] = [parseCheck(row)];
   const ls = list();
@@ -1298,21 +1368,31 @@ class Run {
     this.manifest.entries.push(e);
     this.save();
   }
-  rollback(agent: AgentId, env: SetupContext["env"]): void {
-    if (!this.manifest) return;
-    undo(this.dir, this.manifest.entries.filter((e) => e.agent === agent), env);
+  /** Returns the host undo commands that did not finish (#1476 D-1476-PI-UNDO-1). */
+  rollback(agent: AgentId, env: SetupContext["env"]): string[] {
+    if (!this.manifest) return [];
+    const left = undo(this.dir, this.manifest.entries.filter((e) => e.agent === agent), env);
     this.manifest.entries = this.manifest.entries.filter((e) => e.agent !== agent);
     this.save();
+    return left;
   }
 }
 
-function undo(dir: string, entries: Entry[], env: SetupContext["env"]): void {
+/** #1476 D-1476-PI-UNDO-1: a host undo command (`pi remove`) resolves packages as its install does, so it gets the install
+ *  budget; one that still does not finish is returned, so the result names it. */
+function undo(dir: string, entries: Entry[], env: SetupContext["env"]): string[] {
+  const left: string[] = [];
   for (const e of [...entries].reverse()) {
-    if (e.undo) { runBin(e.undo.bin, e.undo.args, env); continue; }
+    if (e.undo) {
+      const r = runBin(e.undo.bin, e.undo.args, env, undefined, INSTALL_TIMEOUT_MS);
+      if (r.error || r.status !== 0) left.push([e.undo.bin, ...e.undo.args].join(" "));
+      continue;
+    }
     if (!e.file) continue;
     if (e.existed && e.backup) atomicWrite(e.file, readFileSync(path.join(dir, e.backup), "utf8"));
     else unlinkWithRetry(e.file); // D-WIN-ATOMIC-4
   }
+  return left;
 }
 
 /** D-COPILOT-PRIVATE-DIR-1 (#1432): Copilot CLI makes its storage dir (COPILOT_HOME, else ~/.copilot) with mode 700 and refuses
@@ -1430,7 +1510,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   return { exitCode: agents.some((a) => a.status === "FAIL") ? 1 : 0, agents, backupDir: run.manifest ? run.dir : undefined };
 }
 
-async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: boolean, list: () => ListState = () => listState(row, ctx.env)): Promise<AgentResult> {
+async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: boolean, list: () => ListState = () => listState(row, ctx)): Promise<AgentResult> {
   const res: AgentResult = { id: row.id, status: "PASS", v1: [], changes: [], checks: [] };
   const needsBin = !row.config && row.cli;
   if (needsBin) {
@@ -1443,10 +1523,15 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
   const open = openCopilotDir(row, ctx); // D-COPILOT-PRIVATE-DIR-1: the host refuses this dir, so its mode is the one fix
   if (open) return { ...res, status: "FAIL", reason: `${open} is writable by group or others; Copilot CLI keeps its storage dir private`, fix: `chmod go-w ${open}` };
   let plan: Plan;
+  // #1475 D-1475-HOST-NO-START-1: codex has a config row, so setup reads its list only in verify, after the write (no extra
+  // run); a dry run and doctor (one shared list run) read it first, so a host that cannot start is SKIPPED there too.
+  const readsList = needsBin || (dryRun && row.listCommand?.reader === "codex-mcp-get");
+  let down: string | undefined;
+  const verifyList = (): ListState => { const s = listState(row, ctx); down = s.broken; return s; };
   try {
-    const ls = needsBin ? list() : { status: undefined, check: undefined, broken: undefined };
+    const ls = readsList ? list() : { status: undefined, check: undefined, broken: undefined };
     if (ls.broken) return { ...res, status: "SKIPPED", reason: ls.broken };
-    const listed = ls.check?.ok === true && (!ls.noList || linkedExtension(row, ctx).ok);
+    const listed = !!needsBin && ls.check?.ok === true && (!ls.noList || linkedExtension(row, ctx).ok);
     plan = planRow(row, listed, copyCheck(row, ctx.pkgDir)?.ok === false, ctx.env, listed && ls.status === "disabled");
     if (row.id === "omp") planOmpImport(row, plan.edits, ctx);
   } catch (e) { return { ...res, status: "FAIL", reason: (e as Error).message }; }
@@ -1465,7 +1550,7 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
     }
     for (const args of plan.cli) {
       const r = runBin(row.cli!.bin, args, ctx.env, row.cli!.input ?? "", INSTALL_TIMEOUT_MS);
-      if (!installExitOk(r.status, r.status === WIN_EXIT_CRASH && listCheck(row, ctx.env)?.ok === true)) throw new Error(`${row.cli!.bin} ${args.join(" ")} exited ${r.status}: ${`${r.stderr}`.trim()}`);
+      if (!installExitOk(r.status, r.status === WIN_EXIT_CRASH && listCheck(row, ctx)?.ok === true)) throw new Error(installExitLine(row.cli!.bin, res.bin, args, r, ctx.env));
     }
     if (plan.cli.length) for (const args of row.cli!.remove) run.record({ agent: row.id, undo: { bin: row.cli!.bin, args } });
     const refreshNotes: string[] = [];
@@ -1478,7 +1563,7 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
       run.record({ agent: row.id, ran: { bin: row.cli!.bin, args } });
     }
     res.changes.push(...await enableCopilotHooks(row, ctx, run));
-    res.checks = await verifyRow(row, ctx);
+    res.checks = await verifyRow(row, ctx, verifyList);
     if (plan.refresh.length) { // the re-check: a copy that is still old after the host's update
       const w = copyWarn(row, ctx.pkgDir, refreshNotes);
       if (w) res.checks = res.checks.map((c) => (c.name === "copy" ? w : c));
@@ -1492,11 +1577,14 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
     if (bad.length) throw new Error(bad.map((c) => `${c.name}: ${c.detail}`).join("; "));
   } catch (e) {
     const fix = fixLineOf(row); // before the rollback: it reads the files as setup left them
-    run.rollback(row.id, ctx.env);
+    const left = run.rollback(row.id, ctx.env);
     // D-SETUP-HOST-BROKEN-1: the host broke on the install step itself (the list passed): the same SKIPPED line.
-    const broken = row.cli ? hostBroken(row.cli.bin, (e as Error).message) : undefined;
+    const broken = down ?? (row.cli ? hostBroken(row.cli.bin, (e as Error).message) : undefined);
     if (broken) return { ...res, status: "SKIPPED", reason: broken };
-    return { ...res, status: "FAIL", reason: (e as Error).message, rolledBack: true, ...(fix ? { fix } : {}) };
+    const reason = left.length ? `${(e as Error).message}; to finish the rollback, run: ${left.join("; ")}` : (e as Error).message;
+    const gone = qwenGone(row, ctx); // D-1467-QWEN-LINK-GONE-1: the link qwen refused points into a dir that is gone
+    if (gone) return { ...res, status: "FAIL", reason: `${reason}; ${gone.reason}`, rolledBack: true, fix: gone.fix };
+    return { ...res, status: "FAIL", reason, rolledBack: true, ...(fix ? { fix } : {}) };
   }
   return res;
 }
@@ -1520,7 +1608,7 @@ export async function runDoctor(opts: SetupOptions): Promise<SetupResult> {
     opts.onAgent?.(id, "start");
     const native = await nativeResult(row, ctx);
     if (native) { agents.push(native); opts.onAgent?.(id, "done", native); continue; }
-    const list = listOnce(row, ctx.env); // doctor writes nothing, so the list setupRow read is still true for verify
+    const list = listOnce(row, ctx); // doctor writes nothing, so the list setupRow read is still true for verify
     const res = await setupRow(row, ctx, run, true, list);
     // #1376 D-1376-CODEX-PLUGIN-CACHE-1: an entry of ours that names a server.mjs or hook.mjs that is gone (a Codex plugin
     // update replaced the version dir it pointed into) fails with that path and the fix line.
@@ -1531,7 +1619,11 @@ export async function runDoctor(opts: SetupOptions): Promise<SetupResult> {
       // #1383 D-1383-DOCTOR-V1-DATA-1: a v1 data dir is user data setup keeps (ADR-0017 R6; ctx_upgrade moves it aside,
       // D-SEC-V1-ASIDE-1), so doctor lists it in res.v1 as a note; only old forms (hooks, MCP entries) fail and name setup.
       if (res.v1.some((f) => !UPGRADE_REPORT_ONLY_REASONS.includes(f.reason) && !UPGRADE_KEEP_ASIDE_REASONS.includes(f.reason))) { res.status = "FAIL"; res.reason = V1_FORM_REASON; }
-      else if (res.changes.length && !onlyTrust(row, res.changes) && !hasPluginIssue(row)) { res.status = "FAIL"; res.reason = notSetUpReason(row, res, ctx.env); }
+      else if (res.changes.length && !onlyTrust(row, res.changes) && !hasPluginIssue(row)) {
+        const gone = qwenGone(row, ctx); // D-1467-QWEN-LINK-GONE-1: setup again would hit the same refused link
+        res.status = "FAIL"; res.reason = gone?.reason ?? notSetUpReason(row, res, ctx.env);
+        if (gone) res.fix = gone.fix;
+      }
       else {
         res.checks = await verifyRow(row, ctx, list);
         const bad = res.checks.filter((c) => !c.ok);

@@ -4,7 +4,7 @@
 
 [![npm downloads](https://img.shields.io/npm/dt/context-mode?label=npm%20downloads)](https://www.npmjs.com/package/context-mode) [![GitHub stars](https://img.shields.io/github/stars/mksglu/context-mode?style=flat&color=yellow)](https://github.com/mksglu/context-mode) [![Discord](https://img.shields.io/discord/1478479412700909750?label=Discord&logo=discord&color=5865f2)](https://discord.gg/DCN9jUgN5v) [![License: ELv2](https://img.shields.io/badge/License-ELv2-blue.svg)](LICENSE)
 
-**35K GitHub stars · 1M npm downloads** (read 2026-12-04, [stats.json](stats.json)) · on the Hacker News front page and GitHub Trending: [charts and sources](#adoption-stars-and-npm-downloads)
+**36K GitHub stars · 1.1M npm downloads** (read 2026-12-11, [stats.json](stats.json)) · on the Hacker News front page and GitHub Trending: [charts and sources](#adoption-stars-and-npm-downloads)
 
 > The Context Mode plugin is free and local, with its source open on GitHub. **Context Mode Gateway** is a separate hosted service with its own account and subscription. It takes the same idea from tool output to the whole conversation: Gateway Recall keeps long sessions searchable, and Gateway Memory shares what your agents learn across sessions and tools. [See how the Gateway works](https://contextmode.ai/docs/how-saving-works?utm_source=github&utm_medium=readme&utm_content=quote)
 
@@ -53,9 +53,7 @@ Pick your agent: [Claude Code](#install-claude-code) · [Codex](#install-codex) 
 
 Open its block and copy its own install command. Each block also holds the update, check and remove steps, and the [Install guide](https://contextmode.ai/docs/engine/install?utm_source=github&utm_medium=readme&utm_content=install) walks through them.
 
-The plugin needs Node 24.15.0 or later, from the engines field in [package.json](package.json). On Windows, add Git for Windows: the shell tools run in Git Bash, and doctor checks for it.
-contextmode installs as the npm package and command `context-mode`.
-Claude Code, Codex, Gemini CLI and Qwen Code install from GitHub, and each of their commands names the release branch.
+The plugin needs Node 24.15.0 or later, from the engines field in [package.json](package.json). On Windows, add Git for Windows: the shell tools run in Git Bash, and doctor checks for it. contextmode installs as the npm package and command `context-mode`. Claude Code, Codex, Gemini CLI and Qwen Code install from GitHub, and each of their commands names the release branch.
 
 <details id="install-claude-code"><summary><b>Claude Code</b></summary>
 
@@ -81,7 +79,7 @@ Hooks ✓ (package) · MCP ✓ · Skills ✓
 ```sh
 codex plugin marketplace add mksglu/context-mode
 codex plugin add context-mode@context-mode
-# one-time step: trust the plugin hooks
+# trust the plugin hooks (Codex asks again after each plugin update)
 npm i -g context-mode
 context-mode setup --agents codex
 ```
@@ -193,16 +191,19 @@ Hooks ✓ (the plugin's own event handlers) · MCP ✓ · Skills ✓
 
 ```sh
 opencode plugin add context-mode
+opencode plugin context-mode --global    # OpenCode 1.19
 ```
 
 ```sh
 # update
-opencode plugin update
+opencode plugin update                           # OpenCode 2
+opencode plugin context-mode --global --force    # OpenCode 1.19
 # check
 opencode mcp list --pure          # OpenCode 1.19
 opencode mcp list --standalone    # OpenCode 2
 # remove
-opencode plugin remove context-mode
+opencode plugin remove context-mode              # OpenCode 2
+context-mode setup --remove --agents opencode    # OpenCode 1.19, then drop it from "plugin"
 ```
 
 Hooks ✓ (the plugin's own event handlers) · MCP ✓ · Skills ✓
@@ -618,7 +619,8 @@ Commands in the agent: `/ctx-stats` shows the `ctx_stats` result, `/ctx-doctor` 
 - Doctor and the debug report remove secrets by their structure before they print.
 
 Code from `ctx_execute` runs on your host as your user, with your files, your network and your environment except the preload variables, so keep your agent's own permission prompts on. Here "sandbox" means the output stays in the sandbox and out of the context.
-Your agent's Bash deny rules also apply to `ctx_execute` code in every language. They match the code text your agent sends, and your operating system decides which files that code can open.
+Your agent's Bash deny and ask rules also apply to `ctx_execute` and `ctx_batch`: to each shell command, and to a command written anywhere in code of another language or in inline interpreter code such as python -c, for example os.system('git push'). They match the code text your agent sends. A command the code builds while it runs, by joining or decoding strings, stays outside that text, and your operating system decides which files the code can open.
+When one Claude Code settings file fails to parse, the rules of the other files still apply, and `ctx_doctor` names that file.
 What the plugin stores, where, and how to delete it: [Privacy](https://contextmode.ai/docs/engine/privacy?utm_source=github&utm_medium=readme&utm_content=privacy).
 
 ## Context Mode Gateway

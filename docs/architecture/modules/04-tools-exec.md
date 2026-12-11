@@ -12,7 +12,8 @@ All from 00 §3.3, verbatim, no new text:
 |---|---|
 | `UNKNOWN_FIELD` | `Unknown field "<f>". Fix: use "queries".` |
 | `TIMEOUT` | `Timed out after <ms> ms. Fix: pass background: true.` |
-| `NO_RUNTIME` | `No <lang> runtime on PATH. Fix: install it or pick another language.` |
+| `NO_RUNTIME` | `No <lang> runtime on PATH. Fix: install it or pick another language.` (a supported id only) |
+| `INVALID_ARGS` | `Invalid argument language "<value>". Fix: pass shell, powershell, javascript, typescript, python, or the name of a program on PATH.` (any other value with no program of that name on PATH, D-1472-LANG-1) |
 | `FETCH_FAILED` | `Fetch failed: <code>. Fix: check the URL or proxy.` |
 | `OUTSIDE_ROOT` | `Path <p> is outside the project and the folders added to this session. Fix: use a path inside <root>, or add its folder to the session (Claude Code /add-dir, Codex --add-dir).` (D-1398-HOST-ROOTS-1) |
 
@@ -54,7 +55,7 @@ This text is frozen (ADR-0005, PR1–PR12 lint); do not fix the "default 120000"
 1. Parse `input` with `ExecuteInput.safeParse`. On failure: `isError: true`, `text = errorText("UNKNOWN_FIELD", { f: firstUnknownKey })` if the Zod issue is `unrecognized_keys`; any other parse failure returns the first Zod issue message as-is (no mapped key — this path is schema-shape, not a named error case).
 2. Resolve the working directory: `ctx.project.worktree`.
 3. If `input.file` is set: call `isInside(ctx.project.containmentRoot, resolve(ctx.project.worktree, input.file))`. False → return `isError: true`, `text = errorText("OUTSIDE_ROOT", { p: input.file, root: ctx.project.containmentRoot })`.
-4. Resolve the runtime binary: `findRuntime(input.language)`. `null` → return `isError: true`, `text = errorText("NO_RUNTIME", { lang: input.language })`.
+4. Resolve the runtime binary: `findRuntime(input.language)`. `null` → return `isError: true`, `text = noRuntimeError(input.language).toLine()`: a supported id gives `NO_RUNTIME` (Windows shell: `NO_GIT_BASH`); any other value gives `INVALID_ARGS` with the value JSON-quoted and the five ids (D-1472-LANG-1).
 5. Build argv for the resolved runtime (00 §4 `runProcess`), per language:
    - `shell`: on POSIX, `[sh, "-c", input.code]`; on Windows, `[sh.exe equivalent found by findRuntime, "-c", input.code]` — no `cmd.exe`/git-Bash choice (TECH-SPEC §8).
    - `powershell`: `[pwsh_or_powershell_path, "-NoProfile", "-NonInteractive", "-Command", preludeAndCode]`, where `preludeAndCode` prepends a UTF-8 BOM and a console-encoding prelude line (`[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`) ahead of `input.code` (TECH-SPEC §8, S-TIMEOUT process-tree note).
@@ -164,7 +165,7 @@ Indexing in steps 7–8 runs on a worker thread / child process per ADR-0016 ("s
 - A18: the wrapper's own timeout exit code is 124 (POSIX `timeout` convention); no source names one.
 - A19: step-7/8 indexing runs via `node:worker_threads`, the only built-in matching ADR-0016's "worker thread (or child process)" note without a new dependency.
 - A20: error key placement and priority. `00-architecture.md` §3.3 is the one canonical table for keys shared across modules; it already holds `ONE_OF_INPUT`, `INVALID_ARGS`, `SPAWN_FAILED` (DECISIONS-r9 M23). A key used by only one module (`PLUGIN_ROOT_MISSING`, `CONFIG_PARSE_FAILED`, both `tools-ops`-only) stays defined in that module's own file (`07-tools-ops.md` §2/§4, A-T2) and is not duplicated into 00 §3.3. Priority order when a handler could match more than one key: (1) schema/shape errors first (`UNKNOWN_FIELD`, `ONE_OF_INPUT`, `INVALID_ARGS` — zod or an explicit field check, before any I/O); (2) resource-resolution errors (`OUTSIDE_ROOT`, `PLUGIN_ROOT_MISSING`, `CONFIG_PARSE_FAILED`); (3) execution errors (`SPAWN_FAILED`, `NO_RUNTIME`, `TIMEOUT`). This module (`tools-exec`) only ever reaches keys already listed in §1 above; it does not add a new key.
-- A21 (intern M3 Q1, Q4-Q8): `run.mjs` runs only a routing deny; a user deny rule, `POLICY_UNREADABLE_LINE` and `PARSE_ERROR_DENY_LINE` still refuse (D-M3-X1-1). `run.mjs` and `search.mjs` are two output names of one entry `src/entries/run.ts`; `search.mjs <source-id> "<terms>"` (D-M3-X1-2). Agent is always `RUN_WRAPPER_AGENT` (`claude-code`); project dir is the wrapper cwd (D-M3-X1-3). `PLAIN_OUTPUT_ENV` lives only in `constants.ts` (D-M3-X1-4). No `worker_threads` indexer: `run.mjs` is already its own process (D-M3-X1-5, replaces A19). The `more:` line prints only when `selectChunks` left chunks out (D-M3-X1-6).
+- A21 (intern M3 Q1, Q4-Q8): `run.mjs` runs only a routing deny; a user deny rule, `POLICY_UNREADABLE_LINE` and `PARSE_ERROR_DENY_LINE` still refuse (D-M3-X1-1). `run.mjs` and `search.mjs` are two output names of one entry `src/entries/run.ts`; `search.mjs <source-id> "<terms>" [project-dir] [offset]` (D-M3-X1-2); blank terms read the output in order, page by page, as the ctx_search ordered read does (D-1466-TWIN-READ-1). Agent is always `RUN_WRAPPER_AGENT` (`claude-code`); project dir is the wrapper cwd (D-M3-X1-3). `PLAIN_OUTPUT_ENV` lives only in `constants.ts` (D-M3-X1-4). No `worker_threads` indexer: `run.mjs` is already its own process (D-M3-X1-5, replaces A19). The `more:` line prints only when `selectChunks` left chunks out (D-M3-X1-6).
 
 ## Changes
 

@@ -17,7 +17,8 @@ import type { DbHandle, ProjectContext, ToolContext, ToolReply } from "../core/c
 import { appendEvent, ownCallRow } from "../core/journal/append.ts";
 import { installExitGuard } from "../core/lifecycle/exit.ts";
 import { resolveConfigDir } from "../core/project/config-dir.ts";
-import { resolveProject } from "../core/project/resolve.ts";
+import { resolveProject, resolveProjectFrom } from "../core/project/resolve.ts";
+import { unsupportedHostOf } from "../core/ops/unsupported-host.ts";
 import { cleanupProject, sweepDeadProjects } from "../core/store/cleanup.ts";
 import { closeDb, openDb } from "../core/store/db.ts";
 import { removeOwnerPid, writeOwnerPid } from "../core/store/owners.ts";
@@ -341,8 +342,10 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
       // §5 step 6a, 7a: resolved lazily, at most once per call, never cached across calls.
       let project: ProjectContext | undefined;
       const projectOf = (): ProjectContext => {
-        if (agent === undefined) throw new CtxError("NO_PROJECT", { kind: "--agent" });
-        project ??= resolveProject(agent, { env, argv: callArgv, cwd: workspaceCwdOf(meta, process.cwd(), process.argv[1]), piCwd: undefined });
+        // D-1458-ZED-CWD-1: a known MCP-only host (UNSUPPORTED_HOSTS, e.g. Zed) has no --agent; its project is the spawn folder.
+        if (agent === undefined && unsupportedHostOf({ clientName: server.server.getClientVersion()?.name }) === undefined) throw new CtxError("NO_PROJECT", { kind: "--agent" });
+        const src = { env, argv: callArgv, cwd: workspaceCwdOf(meta, process.cwd(), process.argv[1]), piCwd: undefined };
+        project ??= agent === undefined ? resolveProjectFrom("spawn-cwd", "gemini", src) : resolveProject(agent, src);
         return project;
       };
       const ctx: ToolContext = {
@@ -440,8 +443,11 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
 
   // §5 step 9, then step 10 (stdio last). No other timer (§5 step 9c).
   let handle: StdioServerHandle | undefined;
-  // §5 step 9a, impl/02 §7.2: removeOwnerPid, then closeDb, each best-effort (never blocks shutdown).
+  // §5 step 9a, impl/02 §7.2: removeOwnerPid, best-effort (never blocks shutdown).
   // D-M5-R1-1: the server also removes its own stop marker, so owners/ holds no file of a dead server.
+  // D-WIN-EXIT-1: no closeDb here. Its checkpoint and the last-connection close are sync fsyncs on the main thread, and a
+  // slow disk took 0.38-4.9 s there, past GP9 "exit < 2 s". Every commit is FULL-synced into the WAL, so the SIGTERM
+  // that follows loses nothing: the next open replays the WAL, and the next writer's close or auto-checkpoint merges it.
   function shutdown(): void {
     for (const db of held) {
       try {
@@ -451,7 +457,6 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
       } catch (err) {
         console.error(err);
       }
-      closeDb(db); // never throws (impl/02 §6.3)
     }
     handle?.close().catch((err: unknown) => console.error(err));
   }

@@ -126,6 +126,30 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
     assert.equal(d3.status, "PASS", d3.detail);
   });
 
+  // D-OC-PLUGIN-INPROC-2: OpenClaw copies the plugin bundle into a tmp dir before loading it, so the in-process
+  // doctor cannot derive the server bundle an entry names; the entry setup wrote must PASS, and a foreign entry
+  // (one that no longer names this agent) must stay a finding.
+  test("D3 OpenClaw in-process: the own MCP entry setup wrote PASSes (D-OC-PLUGIN-INPROC-2)", (t) => {
+    const home = tmp(t);
+    const row = getAdapter("openclaw");
+    put(path.join(home, ".openclaw", "openclaw.json"), {
+      mcp: { servers: { "context-mode": { command: "node", args: [path.join("release-out", "server.mjs"), "--agent", "openclaw"] } } },
+    });
+    const d3 = checkHostConfig(row, { HOME: home, USERPROFILE: home }, home);
+    assert.equal(d3.status, "PASS", d3.detail);
+  });
+
+  test("D3 OpenClaw in-process: an entry that no longer names the agent is still a finding", (t) => {
+    const home = tmp(t);
+    const row = getAdapter("openclaw");
+    put(path.join(home, ".openclaw", "openclaw.json"), {
+      mcp: { servers: { "context-mode": { command: "node", args: [path.join("release-out", "server.mjs")] } } },
+    });
+    const d3 = checkHostConfig(row, { HOME: home, USERPROFILE: home }, home);
+    assert.equal(d3.status, "FAIL");
+    assert.equal(d3.detail, "wrong: MCP entry");
+  });
+
   test("[M5] doctor-config/D3-codex-features-hooks-false-fails-hook-entries", (t) => {
     const home = tmp(t);
     const row = codexInstall(home, { features: "[features]\nhooks = false\n" });

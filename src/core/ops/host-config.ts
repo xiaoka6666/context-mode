@@ -465,6 +465,9 @@ export function ownMcpValue(agent: AgentId, node: string, server: string): Recor
 export interface OwnAccept {
   nodePath?: boolean;             // an absolute node path (setup writes process.execPath) counts as `node`
   listEntries?: readonly string[]; // list entries setup writes in place of the upgrade form (OpenCode plugin file path)
+  /** D-OC-PLUGIN-INPROC-2: doctor-only. The in-process OpenClaw plugin cannot derive the server bundle an entry
+   *  names (copy-to-tmp-dir), so a well-shaped own MCP entry is accepted as-is; setup/ctx_upgrade still regenerate it. */
+  inProcOwn?: boolean;
 }
 
 /** D-DOC-RT-1, D-OC2-ENTRY-1: the OpenCode plugin entry setup lists (D-WIN-OCENTRY-1): the package dir, the running server bundle's dir. */
@@ -494,6 +497,17 @@ const opencodeSpec = (x: unknown): unknown => (isPlainObject(x) ? x[OPENCODE_PAC
 const isNpmOf = (bare: string) => (s: unknown): boolean => typeof s === "string" && (s === bare || s.startsWith(bare + NPM_VERSION_SEP));
 const swapField = (field: string, spec: string) => (x: unknown): unknown => (isPlainObject(x) ? { ...x, [field]: spec } : spec);
 
+/** D-OC-PLUGIN-INPROC-2: the shape doctor accepts for an OpenClaw in-process entry — a node `command` and an
+ *  `args` list that names the agent. The server bundle path is not compared: in-process it cannot be derived. */
+function isOwnMcpEntry(agent: AgentId, v: unknown): boolean {
+  if (!isPlainObject(v)) return false;
+  if (!isNodeCommand(v[MCP_COMMAND_FIELD])) return false;
+  const args = v[MCP_ARGS_FIELD];
+  if (!Array.isArray(args)) return false;
+  const at = args.lastIndexOf(AGENT_ARG);
+  return at >= 0 && at + 1 < args.length && args[at + 1] === agent;
+}
+
 // D-M5-O1-4: the own entries a host config holds per agent. Hook entries ship in the release's hook files
 // (build/manifests.ts); this module regenerates the MCP entry and the plugin/package list entry.
 function ownTargets(agent: AgentId, accept: OwnAccept): OwnTarget[] {
@@ -502,6 +516,11 @@ function ownTargets(agent: AgentId, accept: OwnAccept): OwnTarget[] {
     return [{
       key: mcp.key,
       next(current) {
+        // D-OC-PLUGIN-INPROC-2: OpenClaw copies the plugin bundle into a tmp dir before loading it, so neither
+        // process.argv[1] (the host entry) nor import.meta.url (the tmp copy) can derive the server bundle the entry
+        // names. Doctor (accept.inProcOwn) accepts a well-shaped entry setup wrote; setup/ctx_upgrade still
+        // regenerate it, so a stale or broken command/args is repaired and a foreign entry stays a D3 finding.
+        if (agent === "openclaw" && accept.inProcOwn === true && isOwnMcpEntry(agent, current)) return current;
         const keep = isPlainObject(current) ? current : {};
         const node = accept.nodePath === true && isNodeCommand(keep[MCP_COMMAND_FIELD]) ? keep[MCP_COMMAND_FIELD] : HOST_NODE_COMMAND;
         return { ...keep, ...ownMcpValue(agent, node, serverScript()) };

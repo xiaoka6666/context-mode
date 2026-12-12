@@ -345,7 +345,8 @@ function mcpWrong(row: AdapterRow, home: string, env: NodeJS.ProcessEnv, worktre
     if (row.id === "opencode") return !opencodeListed(file, worktree);
     const cur = readHostConfig(row.id, file);
     // D-DOC-RT-1: accept the entry setup writes (absolute node, OpenCode plugin file), not only the ctx_upgrade form.
-    return mergeOwnEntries(row.id, cur.text, cur.format, row, { nodePath: true, listEntries: [opencodePluginFile()] }).edits.length > 0;
+    // D-OC-PLUGIN-INPROC-2: inProcOwn lets the in-process OpenClaw entry pass (its bundle cannot be derived there).
+    return mergeOwnEntries(row.id, cur.text, cur.format, row, { nodePath: true, listEntries: [opencodePluginFile()], inProcOwn: true }).edits.length > 0;
   } catch {
     return true; // root missing or the config did not parse: the entry is not what ctx_upgrade writes
   }

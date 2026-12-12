@@ -1412,3 +1412,35 @@ describe("ADR-0019 host config (concurrent blocks)", { concurrency: CONC }, () =
     });
   });
 });
+
+// D-OC-PLUGIN-INPROC-2: OpenClaw copies the plugin bundle into a tmp dir before loading it, so serverScript() cannot
+// name the bundle an entry ships. Doctor accepts the own entry setup wrote; setup/ctx_upgrade still regenerate it,
+// and a present-but-foreign entry keeps being a finding.
+describe("D-OC-PLUGIN-INPROC-2: the OpenClaw entry the in-process plugin cannot recompute", () => {
+  const openclaw = getAdapter("openclaw");
+  const entry = (command, args) => JSON.stringify({ mcp: { servers: { "context-mode": { command, args } } } });
+  const shape = [path.join("release-out", "server.mjs"), C.AGENT_ARG, "openclaw"];
+
+  test("doctor (inProcOwn) accepts the own entry setup wrote, byte for byte", () => {
+    const written = entry("node", shape);
+    const out = mergeOwnEntries("openclaw", written, "json", openclaw, { inProcOwn: true });
+    assert.deepEqual(out.edits, []);
+    assert.equal(out.text, written);
+  });
+
+  test("doctor regenerates an entry that no longer names this agent", () => {
+    assert.ok(mergeOwnEntries("openclaw", entry("node", [shape[0]]), "json", openclaw, { inProcOwn: true }).edits.length > 0);
+  });
+
+  test("doctor regenerates an entry whose command is not node", () => {
+    assert.ok(mergeOwnEntries("openclaw", entry("deno", shape), "json", openclaw, { inProcOwn: true }).edits.length > 0);
+  });
+
+  test("doctor keeps FAILing on an empty home", () => {
+    assert.ok(mergeOwnEntries("openclaw", "", "json", openclaw, { inProcOwn: true }).edits.length > 0);
+  });
+
+  test("setup/ctx_upgrade (no inProcOwn) still regenerate the own entry", () => {
+    assert.ok(mergeOwnEntries("openclaw", entry("node", shape), "json", openclaw).edits.length > 0);
+  });
+});

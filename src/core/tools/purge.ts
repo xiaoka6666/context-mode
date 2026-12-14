@@ -41,7 +41,7 @@ function scopesOf(input: CtxPurgeInput): PurgeScope[] {
   return PURGE_SCOPES.filter((s) => set[s]);
 }
 
-function changes(raw: DatabaseSync, sql: string, ...args: string[]): number {
+function changes(raw: DatabaseSync, sql: string, ...args: Array<string | number>): number {
   return Number(raw.prepare(sql).run(...args).changes);
 }
 
@@ -52,7 +52,12 @@ function purgeScope(db: DbHandle, scope: PurgeScope, input: CtxPurgeInput): numb
   if (scope === "source") {
     // D-PATH-LABEL-1: a path label is named by either slash form. D-LABEL-HANDLE-1/2: a stored label wins, then
     // a source's handle (so a long label is purged by its short handle); no "#" suffix match for a delete.
-    const label = pickSource(db, input.source as string, false).label;
+    // D-HANDLE-SCOPE-2 (#1493): a handle deletes that one source; a label deletes every source with it.
+    const pick = pickSource(db, input.source as string, false);
+    if (pick.via === "handle" && pick.id !== null) {
+      return deleteChunkRows(raw, { sourceId: pick.id }) + changes(raw, "DELETE FROM sources WHERE id = ?", pick.id);
+    }
+    const label = pick.label;
     return deleteChunkRows(raw, { label }) + changes(raw, "DELETE FROM sources WHERE label = ?", label);
   }
   const chunks = deleteChunkRows(raw, "all");
@@ -71,7 +76,7 @@ async function handler(input: CtxPurgeInput, ctx: ToolContext): Promise<ToolRepl
   if (scopes.length > 1) return reply(PURGE_MANY_SCOPES_LINE, true);
   const scope = scopes[0];
   try {
-    const db = await openDb(ctx.project);
+    const db = await openDb(ctx.project, { inCall: true }); // D-1457-INPROC-DEFER-4
     try {
       // Steps 2 and 6: one BEGIN IMMEDIATE; withWrite commits or rolls back.
       const rows = withWrite(db, (h) => purgeScope(h, scope, input));

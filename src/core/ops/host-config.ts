@@ -31,14 +31,17 @@ function formatOf(path: string): HostConfigFormat {
   return "json";
 }
 
+/** #849 (D-M5-O1-3): the OpenCode config file for `path` (an opencode.json): the opencode.jsonc beside it when that file
+ *  is there, else `path`. Setup, doctor and ctx_upgrade write and read this one file (D-R133-OC-JSONC-1, #1497). */
+export function opencodeConfigFile(path: string): string {
+  const jsonc = join(dirname(path), OPENCODE_CONFIG_FILES[0]);
+  return existsSync(jsonc) ? jsonc : path;
+}
+
 /** impl/07 §2: raw text + format. OpenCode: a sibling opencode.jsonc wins over opencode.json (#849, D-M5-O1-3).
  *  A file that does not exist reads as "" (an empty config the first write creates). */
 export function readHostConfig(agent: AgentId, path: string): HostConfigText {
-  let file = path;
-  if (agent === "opencode") {
-    const jsonc = join(dirname(path), OPENCODE_CONFIG_FILES[0]);
-    if (existsSync(jsonc)) file = jsonc;
-  }
+  const file = agent === "opencode" ? opencodeConfigFile(path) : path;
   const raw = existsSync(file) ? readFileSync(file, "utf8") : "";
   return { agent, text: hostText(raw), format: agent === "opencode" && !file.endsWith(TOML_EXT) ? "jsonc" : formatOf(file), path: file, layout: hostLayout(raw) }; // CC-WIN-3: BOM and CRLF off for parsing
 }
@@ -297,18 +300,40 @@ function nest(path: KeyPath, value: unknown): unknown {
   return out;
 }
 
+// D-OC2-REMOVE-1: cut one member of an object with its comma; the line it stood alone on goes too. Every other byte,
+// comments included, stays. `clean` is the text with comments and trailing commas blanked (same offsets).
+function dropJsonMember(text: string, clean: string, obj: Extract<Node, { kind: "object" }>, m: Member): string {
+  const k = obj.members.indexOf(m);
+  if (obj.members.length === 1) return text.slice(0, obj.start + 1) + text.slice(obj.end - 1);
+  if (k === obj.members.length - 1) return text.slice(0, obj.members[k - 1].node.end) + text.slice(m.node.end);
+  let start = m.keyStart;
+  let end = m.node.end;
+  while (clean[end] !== ",") end += 1;
+  end += 1;
+  const ls = lineStartOf(text, start);
+  const le = lineEndOf(clean, end);
+  if (clean.slice(ls, start).trim() === "" && clean.slice(end, le).trim() === "") { start = ls; end = le; }
+  else while (clean[end] === " " || clean[end] === "\t") end += 1;
+  return text.slice(0, start) + text.slice(end);
+}
+
 function setJsonText(text: string, format: HostConfigFormat, path: KeyPath, value: unknown): string {
   const doc = scanJson(text, format);
   const unit = indentUnit(doc.root, doc.clean);
-  if (doc.root === null) return render(nest(path, value), unit, "") + "\n";
+  if (doc.root === null) return value === undefined ? text : render(nest(path, value), unit, "") + "\n";
   let node: Node = doc.root;
   let depth = 0;
+  let owner: Extract<Node, { kind: "object" }> | undefined;
+  let hitMember: Member | undefined;
   while (depth < path.length && node.kind === "object") {
     const hit: Member | undefined = node.members.find((m) => m.key === path[depth]);
     if (hit === undefined) break;
+    owner = node;
+    hitMember = hit;
     node = hit.node;
     depth += 1;
   }
+  if (value === undefined) return depth === path.length && owner !== undefined && hitMember !== undefined ? dropJsonMember(text, doc.clean, owner, hitMember) : text;
   if (depth === path.length) {
     return text.slice(0, node.start) + render(value, unit, lineIndent(doc.clean, node.start)) + text.slice(node.end);
   }

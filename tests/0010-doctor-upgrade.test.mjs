@@ -509,6 +509,19 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
     assert.equal(d3.status, "PASS", d3.detail);
   });
 
+  // D-R133-OC-JSONC-1 (#1497): setup 2.2.17 wrote opencode.json next to the user's opencode.jsonc. Real OpenCode 1.19.5
+  // (`opencode debug config --pure`) then loads mcp from both files and the plugin list of opencode.jsonc only, so our hooks never load.
+  test("[R133] doctor-config/D3 opencode: own entries only in opencode.json while opencode.jsonc sets its own plugin list is FAIL with the setup fix (#1497)", (t) => {
+    const home = tmp(t);
+    const dir = path.join(home, ".config", "opencode");
+    put(path.join(dir, "opencode.json"), JSON.stringify({ mcp: { "context-mode": { type: "local", command: ["node", path.join(bundle, "server.mjs"), "--agent", "opencode"], enabled: true } }, plugin: [bundle] }, null, 2));
+    put(path.join(dir, "opencode.jsonc"), '// my settings\n{\n  "$schema": "https://opencode.ai/config.json",\n  "plugin": ["@tarquinen/opencode-dcp@latest"], // keep me\n}\n');
+    const d3 = checkHostConfig(getAdapter("opencode"), { HOME: home, USERPROFILE: home }, home);
+    assert.equal(d3.status, "FAIL", d3.detail);
+    assert.ok(d3.detail.includes(path.join(dir, "opencode.jsonc")), d3.detail);
+    assert.ok(d3.fixCommand.startsWith("context-mode setup"), d3.fixCommand);
+  });
+
   test("[R49] doctor-config/D3 opencode: the project opencode.json lists the plugin is PASS (#1339)", (t) => {
     const home = tmp(t);
     const wt = tmp(t);
@@ -861,11 +874,13 @@ describe("ADR-0010 doctor D8, D9: database and index checks", { concurrency: CON
     const p = project(t);
     await freshDb(p);
     const raw = new DatabaseSync(p.dbPath);
-    raw.exec(`PRAGMA user_version = ${SCHEMA_VERSION - 1}`);
+    // D-1457-AFTER-REPLY-1: above v9 every step only builds an index (D8 PASS "index build pending"); v8 lacks the v9
+    // call_id column, so it is stale.
+    raw.exec("PRAGMA user_version = 8");
     raw.close();
     const r = await checkDb(p);
     assert.equal(r.row.status, "FAIL");
-    assert.equal(r.row.detail, `stale schema (v${SCHEMA_VERSION - 1}, expected v${SCHEMA_VERSION})`);
+    assert.equal(r.row.detail, `stale schema (v8, expected v${SCHEMA_VERSION})`);
     assert.equal(r.row.fixCommand, "run ctx_upgrade");
     assert.equal(r.schemaStale, true);
     assert.equal(r.integrityFailed, false);
@@ -2328,7 +2343,9 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     const { ctx } = await doctor(home);
     mkdirSync(ctx.project.projectDir, { recursive: true });
     const db = new DatabaseSync(ctx.project.dbPath);
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION - 1};`); // stale schema: an older db; a higher one is D-1425-D8-NEWER-1
+    // stale schema: an older db; a higher one is D-1425-D8-NEWER-1. Above v9 every step only builds an index, which D8
+    // passes as "index build pending" (D-1457-AFTER-REPLY-1); v8 lacks the v9 call_id column, so it is stale.
+    db.exec("PRAGMA user_version = 8;");
     db.close();
     const stale = (await doctor(home)).rows.find((r) => r.id === "D8");
     assert.equal(stale.status, "FAIL");
@@ -2406,6 +2423,23 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     const d5b = (await doctor(home)).rows.find((r) => r.id === "D5b");
     assert.equal(d5b.status, "FAIL");
   });
+
+  // #1494 (real opencode-ai 1.19.6): the native entry plus the package dir setup wrote loaded the plugin twice (2 prompt
+  // rows, 2 cmd rows per tool call) while D5b said PASS. A native entry ("context-mode", "context-mode@<tag>") and our
+  // package dir in one list is the double fire; one entry alone is not.
+  for (const [name, list, want] of [
+    ["bare native entry plus our package dir (setup after opencode plugin context-mode --global)", (own) => ["context-mode", own], "FAIL"],
+    ["context-mode@next plus our package dir (D-HF-OPENCODE-GATE-1)", (own) => ["context-mode@next", own], "FAIL"],
+    ["the bare native entry alone", () => ["context-mode"], "PASS"],
+    ["our package dir alone", (own) => [own], "PASS"],
+  ]) {
+    test(`[#1494] doctor/D5b opencode: ${name} is ${want}`, async (t) => {
+      const home = tmp(t);
+      put(path.join(home, ".config", "opencode", "opencode.json"), { $schema: "https://opencode.ai/config.json", plugin: list(path.join(home, "no-bundle")) });
+      const d5b = (await doctor(home, "opencode")).rows.find((r) => r.id === "D5b");
+      assert.equal(d5b.status, want, JSON.stringify(d5b));
+    });
+  }
 
   test("[M5] doctor/codex-effective-hooks-state-no-features-hooks-key-means-true (#1153 #1152)", async (t) => {
     const home = tmp(t);

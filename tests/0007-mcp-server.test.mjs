@@ -5,12 +5,13 @@ import { describe, test, before, after } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, realpathSync, readdirSync, existsSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, realpathSync, readdirSync, existsSync, chmodSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import vm from "node:vm";
+import { DatabaseSync } from "node:sqlite";
 import { z } from "zod/v4";
 import { TOOLS, checkCall } from "../src/core/tools/registry.ts";
 import * as C from "../src/core/contracts/constants.ts";
@@ -579,6 +580,112 @@ describe("ADR-0007 call shape on every host", () => {
     await client.close();
   });
 
+  // #1457 follow-up 2, reported by @Lcstyle: the hooks leave a store from <= 2.2.13 at version 9 (D-1457-HOOK-DEFER-3),
+  // and the server ran the v10 step (CREATE INDEX idx_events_session_seq_state, about 30 s once on a 113k-row store) in
+  // the journal open of its first ctx_* call, on its main thread: that reply and every other request waited, and the
+  // read-only tools answered SCHEMA_STALE on that first call. The reply goes first; the server builds the index after it.
+  const STATE_IDX_1457 = "idx_events_session_seq_state";
+  // A version-9 store as 2.2.13 left it, in its own HOME: every table, no state read index, `rows` events of three
+  // sessions, one body in seven 9,000 B (an overflow page chain, as on a real store).
+  function seed1457(name, rows) {
+    const home = join(root, "h1457-" + name);
+    const dir = join(home, "repo");
+    mkdirSync(dir, { recursive: true });
+    execFileSync("git", ["init", "-q", dir]);
+    const env = { HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: dir, PATH: process.env.PATH ?? "" };
+    const boot = { session_id: "boot", transcript_path: join(home, "t.jsonl"), cwd: dir, permission_mode: "default", hook_event_name: "SessionStart", source: "startup" };
+    const hook = spawnSync(process.execPath, [join(bundleDir, "hook.mjs"), "--agent", "claude-code"], { cwd: dir, env, encoding: "utf8", input: JSON.stringify(boot) });
+    assert.equal(hook.status, 0, hook.stderr);
+    const base = join(home, ".context-mode", "projects");
+    const dbPath = join(base, readdirSync(base)[0], "context.db");
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("DROP INDEX " + STATE_IDX_1457 + "; PRAGMA user_version = 9; BEGIN");
+      const ins = db.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, body, turn, created_at, accessed_at) VALUES (?, ?, 'claude-code', ?, ?, NULL, NULL, ?, ?, ?, 1, 1)");
+      for (let i = 0; i < rows; i++) {
+        const prompt = i % 4 === 0;
+        ins.run("s-1457-" + (i % 3), dir, prompt ? "prompt" : "cmd", prompt ? null : "Bash", i % 5 === 0 ? 0 : 1, i % 7 === 0 ? "x".repeat(9000) : "line " + i, 1 + Math.floor(i / 12));
+      }
+      db.exec("COMMIT");
+    } finally {
+      db.close();
+    }
+    return { env, dir, dbPath };
+  }
+  const store1457 = (db) => ({
+    version: db.prepare("PRAGMA user_version").get().user_version,
+    index: db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?").get(STATE_IDX_1457) !== undefined,
+    rows: db.prepare("SELECT seq, session_id, kind, tool, ok, body FROM events ORDER BY seq").all(),
+  });
+  const read1457 = (dbPath) => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return store1457(db);
+    } finally {
+      db.close();
+    }
+  };
+  const server1457 = async (t, s) => {
+    const client = spawnBundle(join(bundleDir, "server.mjs"), s.env, ["--agent", "claude-code"], { cwd: s.dir });
+    t.after(() => client.kill());
+    await client.request("server/discover", { _meta: CC_ENVELOPE });
+    return client;
+  };
+
+  test("#1457 claude-code: the first ctx_search, ctx_stats and ctx_resume on a version-9 store answer from the store, not with a schema error", { timeout: 60000 }, async (t) => {
+    for (const [name, args] of [["ctx_search", { queries: ["line"] }], ["ctx_stats", {}], ["ctx_resume", { session: "s-1457-0" }]]) {
+      const s = seed1457(name, 240);
+      const client = await server1457(t, s);
+      const r = await client.request("tools/call", { name, arguments: args, _meta: CC_ENVELOPE });
+      const text = r.content[0].text;
+      assert.notEqual(r.isError, true, name + " first call: " + text);
+      assert.ok(!text.includes("schema is version"), name + " first call: " + text);
+      await client.close();
+    }
+  });
+
+  test("#1457 claude-code: the first ctx_execute on a version-9 store replies before the index build; the server builds it after the reply, waits out a writer that holds the lock, keeps answering, and keeps every row", { timeout: 60000 }, async (t) => {
+    const s = seed1457("execute", 7000);
+    const before = read1457(s.dbPath);
+    assert.equal(before.version, 9);
+    assert.equal(before.index, false);
+    const client = await server1457(t, s);
+    // A hook that writes right after the reply: it takes the write lock first and holds it past the busy timeout.
+    const writer = new DatabaseSync(s.dbPath, { timeout: C.DB_TIMEOUT_MS });
+    t.after(() => { if (writer.isOpen) writer.close(); });
+    const r = await client.request("tools/call", { name: "ctx_execute", arguments: { language: "javascript", code: "console.log('r1457 first call')" }, _meta: CC_ENVELOPE });
+    writer.exec("BEGIN IMMEDIATE");
+    const held = performance.now();
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.ok(r.content[0].text.includes("r1457 first call"), r.content[0].text);
+    const at = store1457(writer);
+    assert.equal(at.version, 9, "the reply came back before the v10 step: no index build inside the call");
+    assert.equal(at.index, false);
+    assert.deepEqual(at.rows.slice(0, before.rows.length), before.rows, "every row stays the same");
+    assert.deepEqual(at.rows.slice(before.rows.length).map((row) => [row.tool, row.ok]), [["ctx_execute", 1]], "the call's journal row");
+    writer.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, ok, body, turn, created_at, accessed_at) VALUES ('s-1457-0', ?, 'claude-code', 'prompt', NULL, 1, 'r1457 hook row', 99, 1, 1)").run(s.dir);
+    const asked = performance.now();
+    const list = await client.request("tools/list", { _meta: CC_ENVELOPE });
+    const waited = performance.now() - asked;
+    assert.ok(list.tools.some((tool) => tool.name === "ctx_execute"), JSON.stringify(list));
+    assert.ok(waited < 1000, "tools/list answers while the build waits for the lock, not after it: " + Math.round(waited) + " ms");
+    await new Promise((res) => setTimeout(res, Math.max(0, C.DB_TIMEOUT_MS + 500 - (performance.now() - held))));
+    writer.exec("COMMIT");
+    writer.close();
+    let done = read1457(s.dbPath);
+    for (const end = Date.now() + 4 * C.DB_TIMEOUT_MS; !(done.version === C.SCHEMA_VERSION && done.index) && Date.now() < end; ) {
+      await new Promise((res) => setTimeout(res, 50));
+      done = read1457(s.dbPath);
+    }
+    assert.equal(done.version, C.SCHEMA_VERSION, "the server builds the index after the busy writer is done");
+    assert.equal(done.index, true);
+    assert.deepEqual(done.rows.slice(0, at.rows.length), at.rows, "every row stays the same");
+    assert.deepEqual(done.rows.slice(at.rows.length).map((row) => row.body), ["r1457 hook row"], "the writer's row is kept");
+    const second = await client.request("tools/call", { name: "ctx_search", arguments: { queries: ["line"] }, _meta: CC_ENVELOPE });
+    assert.notEqual(second.isError, true, second.content[0].text);
+    await client.close();
+  });
+
   test("#1398 claude-code: a call inside the project completes in one round (no roots round trip)", async (t) => {
     writeFileSync(join(repo, "r1398-in.md"), "# In project\n");
     const client = await ccClient(t);
@@ -634,6 +741,66 @@ describe("ADR-0007 call shape on every host", () => {
     writeFileSync(join(s.tmpRoot, "loose.md"), "# loose\n");
     const client = await ccClient(t, s.env);
     for (const p of [join(s.otherPad, "log.md"), join(s.tmpRoot, "loose.md")]) {
+      const { r } = await ccCall(client, "ctx_index", { path: p }, [repo]);
+      assert.equal(r.isError, true, p + ": " + r.content[0].text);
+      assert.ok(oneLine(r.content[0].text), r.content[0].text);
+    }
+    await client.close();
+  });
+
+  // #1491: Claude Code 2.1.337 and later (2.1.346 in the report) can put the scratchpad at
+  // <CLAUDE_CODE_TMPDIR or /tmp>/claude-<uid>/s/<12 digits>/scratchpad instead. The 12 digits come from the session id;
+  // Claude Code 2.1.337 cli: b8t(sid) = String(sha256(sid.toLowerCase()).readBigUInt64BE() % 10n**12n).padStart(12, "0").
+  // The ids below are that host function's output for these session ids (known-good literals, not recomputed here).
+  // As in the report, the session's <slug>/<sid>/ folder exists (started/, tasks/) with no scratchpad in it.
+  const SHORT_ID = { "sess-1491-a": "682865243779", "sess-1491-b": "818571057489", "sess-1491-c": "008529332270" };
+  const ccShortScratch = (t, sid, file, text) => {
+    const tmpRoot = realpathSync.native(mkdtempSync(join(tmpdir(), "cm-1491-")));
+    t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
+    const userDir = join(tmpRoot, `claude-${process.getuid()}`);
+    const slug = [...repo].map((c) => ("0" <= c && c <= "9") || ("A" <= c && c <= "Z") || ("a" <= c && c <= "z") ? c : "-").join("");
+    for (const d of ["started", "tasks"]) mkdirSync(join(userDir, slug, sid, d), { recursive: true, mode: 0o700 });
+    const pad = (id) => {
+      const d = join(userDir, "s", id, "scratchpad");
+      mkdirSync(d, { recursive: true, mode: 0o700 });
+      writeFileSync(join(d, file), text);
+      return d;
+    };
+    return { tmpRoot, userDir, pad: pad(SHORT_ID[sid]), env: { CLAUDE_CODE_TMPDIR: tmpRoot, CLAUDE_CODE_SESSION_ID: sid } };
+  };
+
+  test("#1491 claude-code: ctx_execute(file=) reads a file in the session scratchpad at s/<12 digits>/scratchpad in one round", posixOnly, async (t) => {
+    const s = ccShortScratch(t, "sess-1491-a", "agent_issue.md", Array.from({ length: 257 }, (_, i) => "line " + i).join("\n") + "\n");
+    const client = await ccClient(t, s.env);
+    const code = "console.log('r1491 lines ' + require('fs').readFileSync(process.env.CTX_FILE, 'utf8').split('\\n').length)";
+    const { r, round } = await ccCall(client, "ctx_execute", { language: "javascript", code, file: join(s.pad, "agent_issue.md") }, [repo]);
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.ok(r.content[0].text.includes("r1491 lines 258"), r.content[0].text);
+    assert.equal(round, 1, "the session scratchpad must not need a roots round trip");
+    await client.close();
+  });
+
+  test("#1491 claude-code: ctx_index indexes a file in the s/<12 digits>/scratchpad of a session whose id starts with zeros", posixOnly, async (t) => {
+    const s = ccShortScratch(t, "sess-1491-c", "log.md", "# Log\n\nr1491 short scratchpad\n");
+    assert.ok(s.pad.includes(join("s", "008529332270", "scratchpad")), s.pad);
+    const client = await ccClient(t, s.env);
+    const { r, round } = await ccCall(client, "ctx_index", { path: join(s.pad, "log.md") }, [repo]);
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.ok(r.content[0].text.startsWith("Indexed "), r.content[0].text);
+    assert.equal(round, 1, "the session scratchpad must not need a roots round trip");
+    await client.close();
+  });
+
+  test("#1491 claude-code: another session's s/<12 digits>/scratchpad and a linked one stay outside", posixOnly, async (t) => {
+    const s = ccShortScratch(t, "sess-1491-b", "log.md", "# Log\n");
+    const other = join(s.userDir, "s", SHORT_ID["sess-1491-a"], "scratchpad");
+    mkdirSync(other, { recursive: true, mode: 0o700 });
+    writeFileSync(join(other, "log.md"), "# other session\n");
+    const linked = outsideDir(t, "log.md", "# linked\n");
+    rmSync(s.pad, { recursive: true, force: true });
+    symlinkSync(linked, s.pad);
+    const client = await ccClient(t, s.env);
+    for (const p of [join(other, "log.md"), join(s.pad, "log.md")]) {
       const { r } = await ccCall(client, "ctx_index", { path: p }, [repo]);
       assert.equal(r.isError, true, p + ": " + r.content[0].text);
       assert.ok(oneLine(r.content[0].text), r.content[0].text);

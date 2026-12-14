@@ -97,6 +97,77 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     });
   }
 
+  // #1495 (pi, darwin, 2.2.17): "~/.pi/agent/settings.json: the packages[] entry for context-mode has extensions [], which
+  // leaves out pi/index.js, so pi loads no hook". pi 1.10.0 (dist/core/package-manager.js getPackageIdentity,
+  // dedupePackages) keeps npm:context-mode and the local <pkgDir> entry `pi install <pkgDir>` writes as two packages, each
+  // with its own filter. An [] on the npm entry (most likely set to turn off an old v1 entry) leaves the local entry, which
+  // still loads pi/index.js. The gate FAILs only when no context-mode entry pi uses loads pi/index.js.
+  test("[#1495] setup and doctor: extensions [] on npm:context-mode beside the local entry that loads pi/index.js passes the hook gate; both filtered -> FAIL", SKIP_SH, async (t) => {
+    for (const npm of ["npm:context-mode", "npm:context-mode@1.0.169"]) {
+      const s = sandbox(t);
+      // The npm entry is the native `pi install npm:context-mode` at 2.x (pi's npm dir), so D-R38-PI-D4-1 reads it as current, not v1.
+      put(path.join(s.agent, "npm", "node_modules", "context-mode", "package.json"), { name: "context-mode", version: "2.2.17" });
+      const text = JSON.stringify({ packages: [s.pkgDir, { source: npm, extensions: [] }] });
+      put(s.user, text);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["pi"], runId: "p1495" });
+      const a = res.agents[0];
+      assert.equal(a.status, "PASS", `${npm} ${JSON.stringify(a, null, 2)}`);
+      assert.equal(readFileSync(s.user, "utf8"), text, "setup rewrites no user filter");
+      const reg = (await doctor(s)).checks.find((c) => c.name === "hook-registered");
+      assert.equal(reg?.ok, true, `${npm} ${JSON.stringify(reg)}`);
+    }
+    const s = sandbox(t);
+    put(path.join(s.agent, "npm", "node_modules", "context-mode", "package.json"), { name: "context-mode", version: "2.2.17" });
+    put(s.user, { packages: [{ source: s.pkgDir, extensions: ["!pi/index.js"] }, { source: "npm:context-mode", extensions: [] }] });
+    const a = await doctor(s);
+    assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+    assert.ok(regDetail(a).includes(s.user) && regDetail(a).includes("pi/index.js"), regDetail(a));
+  });
+
+  // #1506: a 1.x "npm:context-mode" in pi's npm dir (the spec the 1.0.169 README `pi install npm:context-mode` wrote) is
+  // a v1 finding (D-R38-PI-D4-1). Live (real pi 1.10.0, temp HOME): setup PASSed and changed nothing, doctor FAILed with
+  // "old context-mode entry, run: context-mode setup", round after round. Pi's own `pi update npm:context-mode` moves the
+  // npm dir to 2.x and keeps the entry (ADR-0019 D4: setup fixes what doctor reports, with the agent's own command).
+  function piV1(t, updateExit) {
+    const s = sandbox(t);
+    const log = path.join(s.root, "pi.log");
+    const npmPkg = path.join(s.agent, "npm", "node_modules", "context-mode", "package.json");
+    put(npmPkg, { name: "context-mode", version: "1.0.169" });
+    const update = updateExit === 0
+      ? `printf '%s' '{"name":"context-mode","version":"2.2.18"}' > "${npmPkg}"`
+      : `echo "npm error 404 Not Found" >&2; exit ${updateExit}`;
+    writeFileSync(path.join(s.root, "bin", "pi"), `#!/bin/sh\necho "$*" >> "${log}"\ncase "$1" in\n  list) echo "User packages:"; echo "  context-mode" ;;\n  install) exit 7 ;;\n  update) ${update} ;;\nesac\nexit 0\n`);
+    const text = JSON.stringify({ packages: ["npm:context-mode"] });
+    put(s.user, text);
+    const updates = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((l) => l.startsWith("update")) : []);
+    return { ...s, text, npmPkg, updates };
+  }
+
+  test("[#1506] setup runs pi's own `pi update npm:context-mode` on a 1.x npm entry, keeps the entry; doctor then PASSes", SKIP_SH, async (t) => {
+    const s = piV1(t, 0);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["pi"], runId: "p1506" });
+    const a = res.agents[0];
+    assert.equal(a.status, "PASS", JSON.stringify(a, null, 2));
+    assert.deepEqual(s.updates(), ["update npm:context-mode"], "setup runs pi's own update for the one package");
+    assert.equal(JSON.parse(readFileSync(s.npmPkg, "utf8")).version, "2.2.18");
+    assert.equal(readFileSync(s.user, "utf8"), s.text, "the native npm entry stays");
+    const d = await doctor(s);
+    assert.equal(d.status, "PASS", JSON.stringify(d, null, 2));
+    assert.equal(s.updates().length, 1, "doctor runs no update");
+  });
+
+  test("[#1506] setup and doctor agree when `pi update npm:context-mode` exits 1: both FAIL and name that command", SKIP_SH, async (t) => {
+    const s = piV1(t, 1);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["pi"], runId: "p1506f" });
+    const a = res.agents[0];
+    assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+    assert.ok(`${a.reason} ${a.fix ?? ""}`.includes("pi update npm:context-mode"), JSON.stringify(a, null, 2));
+    assert.equal(readFileSync(s.user, "utf8"), s.text, "setup keeps the user's entry");
+    const d = await doctor(s);
+    assert.equal(d.status, "FAIL", JSON.stringify(d, null, 2));
+    assert.equal(d.fix, "pi update npm:context-mode", JSON.stringify(d, null, 2));
+  });
+
   test("[D-NI-PI-GATE-1] doctor: a filter on another package is not ours -> PASS", SKIP_SH, async (t) => {
     const s = sandbox(t);
     put(s.user, { packages: [s.pkgDir, { source: "npm:other-pkg", extensions: [] }] });
@@ -859,13 +930,81 @@ createInterface({ input: process.stdin }).on("line", (l) => {
       assert.equal(d.agents[0].status, "PASS", JSON.stringify(d.agents[0]));
     });
 
-    test("1.19 control: the bare name under the 1.x plugin key stays the v1 entry (D4), unchanged by #1344", SKIP_SH_OC, async (t) => {
+    // #1494 (real opencode-ai 1.19.6, temp HOME): `opencode plugin context-mode --global` writes the bare name under the 1.x
+    // "plugin" key and OpenCode loads it as context-mode@latest from npm (2.2.16, cached in
+    // ~/.cache/opencode/packages/context-mode@latest). `context-mode setup` then added the package dir next to it, the
+    // plugin loaded twice: 2 system payload copies, 2 prompt rows and 2 cmd rows per tool call, while doctor said PASS.
+    // OpenCode 1.19.6 keeps a cached package: with context-mode 1.0.169 in that cache the same bare entry loads v1
+    // (live run, no refresh), so that case stays the v1 entry D4 reports.
+    const OC119_CONFIG = { $schema: "https://opencode.ai/config.json", plugin: ["context-mode"] }; // the file the 1.19.6 native install writes
+    function fakeOpencode119(s) {
+      // D-OC1-LIST-2: OpenCode 1.x `debug config --pure` prints the merged config.
+      const file = path.join(s.root, "bin", "opencode");
+      writeFileSync(file, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.19.6"; exit 0; fi\nif [ -f "${s.file}" ]; then cat "${s.file}"; else exit 1; fi\n`);
+      chmodSync(file, 0o755);
+    }
+    function cachedPackage(s, version) {
+      // The cache OpenCode 1.19.6 loads the bare entry from: <cache>/opencode/packages/context-mode@latest.
+      const dir = path.join(s.home, ".cache", "opencode", "packages", "context-mode@latest");
+      mkdirSync(path.join(dir, "node_modules", "context-mode"), { recursive: true });
+      writeFileSync(path.join(dir, "package.json"), JSON.stringify({ dependencies: { "context-mode": version } }, null, 2) + "\n");
+      writeFileSync(path.join(dir, "node_modules", "context-mode", "package.json"), JSON.stringify({ name: "context-mode", version }));
+    }
+
+    test("1.19 control: the bare name under the 1.x plugin key stays the v1 entry (D4) when OpenCode's cache holds context-mode 1.x (#1344, #1494)", SKIP_SH_OC, async (t) => {
       const s = sandbox(t);
       fakeOpencode(s, "1.19.5");
+      cachedPackage(s, "1.0.169");
       put(s, { plugin: ["context-mode"] });
       const d = await runDoctor(opts(s));
       assert.equal(d.agents[0].status, "FAIL", JSON.stringify(d.agents[0]));
       assert.ok(d.agents[0].reason.includes("old context-mode entry"), d.agents[0].reason);
+    });
+
+    test("1.19 native install plugin:[\"context-mode\"] (opencode plugin context-mode --global): setup adds no path entry, doctor passes (#1494)", SKIP_SH_OC, async (t) => {
+      const s = sandbox(t);
+      fakeOpencode119(s);
+      put(s, OC119_CONFIG);
+      const res = await runSetup({ ...opts(s), runId: "m" });
+      assert.equal(res.exitCode, 0, JSON.stringify(res.agents.map((a) => [a.id, a.status, a.reason])));
+      assert.deepEqual(plugins(s), ["context-mode"], "one entry: the native one loads the hooks; a path entry next to it loads them twice");
+      const d = await runDoctor(opts(s));
+      assert.equal(registered(d).ok, true, JSON.stringify(registered(d)));
+      assert.equal(d.agents[0].status, "PASS", JSON.stringify(d.agents[0]));
+    });
+
+    test("1.19 native install with context-mode 2.x in OpenCode's cache: setup adds no path entry (#1494)", SKIP_SH_OC, async (t) => {
+      const s = sandbox(t);
+      fakeOpencode119(s);
+      cachedPackage(s, "2.2.16");
+      put(s, OC119_CONFIG);
+      const res = await runSetup({ ...opts(s), runId: "n" });
+      assert.equal(res.exitCode, 0, JSON.stringify(res.agents.map((a) => [a.id, a.status, a.reason])));
+      assert.deepEqual(plugins(s), ["context-mode"]);
+    });
+
+    test("our path entry next to the bare 1.19 native entry loads twice: doctor FAILs hook-registered, setup drops our path entry only (#1494)", SKIP_SH_OC, async (t) => {
+      const s = sandbox(t);
+      fakeOpencode119(s);
+      put(s, { ...OC119_CONFIG, plugin: ["my-own-plugin", "context-mode", own(s)] }); // what setup 2.2.16 left after the native install
+      const d = await runDoctor(opts(s));
+      assert.equal(d.agents[0].status, "FAIL", JSON.stringify(d.agents[0]));
+      const c = registered(d);
+      assert.ok(c && !c.ok && c.detail.includes("twice") && c.detail.includes("context-mode setup"), JSON.stringify(d.agents[0]));
+      const res = await runSetup({ ...opts(s), runId: "o" });
+      assert.equal(res.exitCode, 0, JSON.stringify(res.agents.map((a) => [a.id, a.status, a.reason])));
+      assert.deepEqual(plugins(s), ["my-own-plugin", "context-mode"], "user entry and native entry kept");
+      assert.equal(registered(await runDoctor(opts(s))).ok, true);
+    });
+
+    test("bare 1.19 native entry but no MCP entry: the doctor fix line names context-mode setup, not an old entry (#1494)", SKIP_SH_OC, async (t) => {
+      const s = sandbox(t);
+      fakeOpencode119(s);
+      put(s, OC119_CONFIG);
+      const d = await runDoctor(opts(s));
+      assert.equal(d.agents[0].status, "FAIL", JSON.stringify(d.agents[0]));
+      assert.ok(!d.agents[0].reason.includes("old context-mode entry"), d.agents[0].reason);
+      assert.ok(d.agents[0].reason.includes("context-mode setup"), d.agents[0].reason);
     });
 
     test("remove after the native-entry setup restores the original bytes", async (t) => {

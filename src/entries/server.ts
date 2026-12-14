@@ -1,7 +1,7 @@
 // impl/11 §5, impl/00 §5.1. MCP server entry; build/build.mjs bundles it as server.mjs with the prompt
 // inlined (src/prompt/_generated.ts, impl/13 §2.2 step 3). M1 wires the store (DEVIATIONS D-M1-10,
 // D-M1-11, D-M1-T10-1); adapters (M3) and the tool modules (M2-M5) come with their own milestones.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +21,7 @@ import { resolveProject, resolveProjectFrom } from "../core/project/resolve.ts";
 import { unsupportedHostOf } from "../core/ops/unsupported-host.ts";
 import { cleanupProject, sweepDeadProjects } from "../core/store/cleanup.ts";
 import { closeDb, openDb } from "../core/store/db.ts";
+import { buildAfterReply, settled } from "../core/store/deferred.ts";
 import { removeOwnerPid, writeOwnerPid } from "../core/store/owners.ts";
 import { z } from "zod/v4";
 import { TOOLS, checkCall, type RegisteredTool } from "../core/tools/registry.ts";
@@ -161,6 +162,9 @@ function grantedFromInput(responses: Record<string, unknown> | undefined): strin
 // 2.1.331 makes it as <CLAUDE_CODE_TMPDIR or /tmp>/claude-<uid>/<project slug>/<session id>/scratchpad (mode 0700). The
 // current session's scratchpad is a folder the host granted, by default with no setting; it is found by that structure
 // (one entry under claude-<uid> that holds <session id>/scratchpad, a real folder this uid owns), never by a pattern.
+// D-1491-CC-SHORT-SCRATCHPAD-1 (#1491): Claude Code 2.1.337 and later can make it as claude-<uid>/s/<12 digits>/scratchpad
+// instead; the 12 digits are the host's own function of the session id (shortScratchpadId). The host keeps the long folder
+// when it exists, so the long one is looked up first, then the short one, with the same real-folder and owner checks.
 // Another session's scratchpad and the rest of the tmp root stay OUTSIDE_ROOT. A found folder is kept per process.
 const CC_AGENT: AgentId = "claude-code";
 const CC_SESSION_META = "claudecode/sessionId";
@@ -170,6 +174,9 @@ const CC_TMP_ENV = "CLAUDE_CODE_TMPDIR";
 const CC_TMP_DEFAULT = "/tmp";
 const CC_USER_DIR_PREFIX = "claude-";
 const CC_SCRATCHPAD_DIR = "scratchpad";
+const CC_SHORT_DIR = "s";
+const CC_SHORT_ID_MOD = 10n ** 12n;
+const CC_SHORT_ID_DIGITS = 12;
 const scratchpads = new Map<string, string>();
 
 function scratchpadOf(meta: Record<string, unknown> | undefined, env: NodeJS.ProcessEnv): string | undefined {
@@ -189,7 +196,19 @@ function scratchpadOf(meta: Record<string, unknown> | undefined, env: NodeJS.Pro
     scratchpads.set(key, dir);
     return dir;
   }
-  return undefined;
+  const shortDir = join(userDir, CC_SHORT_DIR);
+  const idDir = join(shortDir, shortScratchpadId(sid));
+  const dir = join(idDir, CC_SCRATCHPAD_DIR);
+  if (!ownDir(dir, uid) || !ownDir(idDir, uid) || !ownDir(shortDir, uid)) return undefined;
+  scratchpads.set(key, dir);
+  return dir;
+}
+
+// Claude Code's own id for the short folder: sha256 of the lowercased session id, first 8 bytes as an unsigned big-endian
+// integer, mod 10^12, padded with zeros to 12 digits.
+function shortScratchpadId(sid: string): string {
+  const n = createHash("sha256").update(sid.toLowerCase()).digest().readBigUInt64BE() % CC_SHORT_ID_MOD;
+  return String(n).padStart(CC_SHORT_ID_DIGITS, "0");
 }
 
 // A real folder (not a link) that this uid owns: no step of the scratchpad path can lead elsewhere.
@@ -270,7 +289,7 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
   // §5 step 6b, D-M1-11, D-M1-T7-1: openDb, then cleanupProject (before our own owner file, else
   // its live-owner check always sees us), then writeOwnerPid, then sweepDeadProjects.
   async function openOwn(project: ProjectContext): Promise<DbHandle> {
-    const db = await openDb(project);
+    const db = await openDb(project, { inCall: true }); // D-1457-AFTER-REPLY-1
     // D-M1-T3-5: the config dir comes from the process env, the same one resolveProject used.
     const configDir = resolveConfigDir(process.env);
     try {
@@ -315,6 +334,7 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
   // impl/00 §5.2 step 5, ADR-0009 §0: one journal row per own call (D-M1-10).
   async function journal(project: ProjectContext, ctx: ToolContext, name: string, reply: ToolReply): Promise<void> {
     const db = await ownDb(project);
+    await settled(db.path); // D-1457-AFTER-REPLY-1: never the main thread in SQLite's busy wait on our own build
     appendEvent(db, ownCallRow(project, ctx, name, reply));
   }
 
@@ -400,6 +420,8 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
         if (resolved !== undefined) {
           try {
             await journal(resolved, ctx, tool.name, reply);
+            // D-1457-AFTER-REPLY-1: a pending state index is built after this reply, on a worker thread.
+            buildAfterReply(resolved.dbPath, (err) => console.error("context-mode: state index build: " + (err instanceof Error ? err.message : String(err))));
           } catch (err) {
             // D-ORPHAN-WAL-1, ADR-0010 "doctor always answers": a doctor reply that cannot be journaled stays the
             // reply, with one line that says the row was skipped. Every other tool returns the failure.

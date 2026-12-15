@@ -255,6 +255,10 @@ export const AGENT_FILE_EXT = ".md";
 export const SYNCED_PLUGINS_DIR_NAME = "synced"; // D-CC-POINTER-3 (#1342): <claude dir>/plugins/synced/<id>/<plugin>/agents
 export const HOST_PLUGINS_DIR_NAME = "plugins"; // ~/.claude/plugins/installed_plugins.json
 export const INSTALLED_PLUGINS_FILE = "installed_plugins.json";
+// #1519 D-1519-CC-MARKET-UNDO-1: `claude plugin marketplace add` keeps a marketplace in settings.json extraKnownMarketplaces
+// and in plugins/known_marketplaces.json (Claude Code 2.1.346); setup reads the user's context-mode one before it runs.
+export const CLAUDE_MARKETPLACES_KEY = "extraKnownMarketplaces";
+export const KNOWN_MARKETPLACES_FILE = "known_marketplaces.json";
 export const PLUGIN_AGENT_SEPARATOR = ":"; // plugin agent type "<plugin>:<agent>"
 export const PLUGIN_KEY_SEPARATOR = "@"; // installed_plugins.json key "<plugin>@<marketplace>"
 // D-DOC-D3-SCOPE-1: Claude Code 2.1.274 writes scope + projectPath per installed_plugins.json entry and counts an
@@ -401,6 +405,8 @@ export const INLINE_HTTP_CALLS = Object.freeze(["requests.get(", "requests.post(
 export const SHELL_DUMP_COMMANDS = Object.freeze(["cat", "head", "tail", "sed", "less", "jq", "bat", "more"] as const);
 export const DUMP_COUNT_COMMANDS = Object.freeze(["head", "tail"] as const); // bound by a count flag
 export const DUMP_COUNT_FLAGS = Object.freeze(["-n", "-c", "--lines", "--bytes"] as const); // also "-n20", "--lines=20", "-20"
+// #1517 D-1517-BYTE-COUNT-1: a byte count bounds a dump only as an unsigned integer <= OUTPUT_CAP (as headBounded for a pipe sink).
+export const DUMP_BYTE_FLAGS = Object.freeze(["-c", "--bytes"] as const);
 export const SED_COMMAND = "sed";
 export const SED_QUIET_FLAGS = Object.freeze(["-n", "--quiet", "--silent"] as const); // "sed -n" only
 export const JQ_COMMAND = "jq"; // a dump only with the identity filter (D-M3-E4-7)

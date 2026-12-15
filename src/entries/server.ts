@@ -14,14 +14,15 @@ import {
 } from "../core/contracts/constants.ts";
 import { CtxError } from "../core/contracts/errors.ts";
 import type { DbHandle, ProjectContext, ToolContext, ToolReply } from "../core/contracts/types.ts";
-import { appendEvent, ownCallRow } from "../core/journal/append.ts";
+import { ownCallRow } from "../core/journal/append.ts";
+import { journalWriter } from "../core/journal/writer.ts";
 import { installExitGuard } from "../core/lifecycle/exit.ts";
 import { resolveConfigDir } from "../core/project/config-dir.ts";
 import { resolveProject, resolveProjectFrom } from "../core/project/resolve.ts";
 import { unsupportedHostOf } from "../core/ops/unsupported-host.ts";
-import { cleanupProject, sweepDeadProjects } from "../core/store/cleanup.ts";
+import { retentionPlan, sweepDeadProjects } from "../core/store/cleanup.ts";
 import { closeDb, openDb } from "../core/store/db.ts";
-import { buildAfterReply, settled } from "../core/store/deferred.ts";
+import { buildAfterReply, markRetention, settled } from "../core/store/deferred.ts";
 import { removeOwnerPid, writeOwnerPid } from "../core/store/owners.ts";
 import { z } from "zod/v4";
 import { TOOLS, checkCall, type RegisteredTool } from "../core/tools/registry.ts";
@@ -285,21 +286,28 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
   const pending = new Map<string, Promise<DbHandle>>(); // dbPath -> open in progress or done
   const held: DbHandle[] = [];
   let cleaned = false; // D-M1-11: cleanup runs once per process, never on a timer
+  // D-WIN-EXIT-2: the own-call rows, off the main thread. Its thread boots now (about 15 ms on its own thread, 0.2 ms
+  // here), so the first call's row does not wait for it.
+  const writer = journalWriter();
+  if (!degraded) writer.start();
 
-  // §5 step 6b, D-M1-11, D-M1-T7-1: openDb, then cleanupProject (before our own owner file, else
+  // §5 step 6b, D-M1-11, D-M1-T7-1: openDb, then the retention plan (before our own owner file, else
   // its live-owner check always sees us), then writeOwnerPid, then sweepDeadProjects.
+  // D-1524-RETENTION-SET-1: the plan's deletes run after the reply, on the D-1457-AFTER-REPLY-1 worker.
   async function openOwn(project: ProjectContext): Promise<DbHandle> {
     const db = await openDb(project, { inCall: true }); // D-1457-AFTER-REPLY-1
     // D-M1-T3-5: the config dir comes from the process env, the same one resolveProject used.
     const configDir = resolveConfigDir(process.env);
     try {
-      if (!cleaned) cleanupProject(db, configDir);
+      const plan = cleaned ? undefined : retentionPlan(configDir, project.projectKey);
+      if (plan !== undefined) markRetention(db.path, plan);
       writeOwnerPid(configDir, project.projectKey, serverId);
     } catch (err) {
       closeDb(db);
       throw err;
     }
     held.push(db);
+    writer.open(db.path); // D-WIN-EXIT-2: the writer's connection opens while the first call runs
     if (!cleaned) {
       cleaned = true;
       sweepDeadProjects(configDir);
@@ -332,10 +340,11 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
   }
 
   // impl/00 §5.2 step 5, ADR-0009 §0: one journal row per own call (D-M1-10).
+  // D-WIN-EXIT-2: the row's COMMIT (one WAL fsync) runs on the writer thread, so stdin EOF never waits for it (GP9).
   async function journal(project: ProjectContext, ctx: ToolContext, name: string, reply: ToolReply): Promise<void> {
     const db = await ownDb(project);
     await settled(db.path); // D-1457-AFTER-REPLY-1: never the main thread in SQLite's busy wait on our own build
-    appendEvent(db, ownCallRow(project, ctx, name, reply));
+    await writer.append(db.path, ownCallRow(project, ctx, name, reply));
   }
 
   // §5 steps 5-7: stateless dispatch; ToolContext is built fresh from each request.
@@ -420,8 +429,9 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
         if (resolved !== undefined) {
           try {
             await journal(resolved, ctx, tool.name, reply);
-            // D-1457-AFTER-REPLY-1: a pending state index is built after this reply, on a worker thread.
-            buildAfterReply(resolved.dbPath, (err) => console.error("context-mode: state index build: " + (err instanceof Error ? err.message : String(err))));
+            // D-1457-AFTER-REPLY-1, D-1524-RETENTION-SET-1: a pending state index and the first open's retention run
+            // after this reply, on a worker thread.
+            buildAfterReply(resolved.dbPath, (err) => console.error("context-mode: after-reply store step: " + (err instanceof Error ? err.message : String(err))));
           } catch (err) {
             // D-ORPHAN-WAL-1, ADR-0010 "doctor always answers": a doctor reply that cannot be journaled stays the
             // reply, with one line that says the row was skipped. Every other tool returns the failure.

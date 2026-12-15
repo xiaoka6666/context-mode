@@ -11,6 +11,7 @@ import { BUNDLE_DIR_ENV, INTERNAL_ERROR_LINE, PLUGIN_ID, SERVER_ENTRY_FILE } fro
 import { CtxError } from "../core/contracts/errors.ts";
 import type { HookOutput, ProjectContext, ToolContext, ToolReply } from "../core/contracts/types.ts";
 import { handleHook } from "../core/hooks/dispatch.ts";
+import { closeHookDbs, hookDbs, withHookDbs } from "../core/hooks/spool.ts";
 import { ownJournal } from "../core/journal/own-call.ts";
 import { pinOwnBundleDir } from "../core/ops/bundle-dir.ts";
 import { recordTurnCommit } from "../core/ops/turn-commit-ledger.ts";
@@ -176,11 +177,15 @@ export default {
     let payloadPromise: Promise<string> | undefined;
     let promptHint = ""; // the last UserPromptSubmit hook stdout (the pending-compact summary, when one is due)
     const journal = ownJournal(); // D-HF-INPROC-JOURNAL-1
+    const dbs = hookDbs(); // #1516 D-1516-INPROC-HOOKDB-1: this plugin load's hook handles, one per store
     let commitChain: Promise<unknown> | undefined; // serializes concurrent commitTurn calls; kept resolved even when an attempt fails (see commitTurn)
     let commitDataRoot: string | undefined; // memoized resolveConfigDir(env) (one mkdir + realpath)
 
+    // #1516 D-1516-INPROC-HOOKDB-1: run every hook in this load's scope, so the calls share one store handle
+    // instead of opening (and never closing) a fresh one per call — unlike the standalone hook process, this
+    // entry lives for the whole Gateway process.
     const call = (raw: Record<string, unknown>): Promise<HookOutput> =>
-      handleHook(AGENT, { ...raw, sessionId, directory: cwd }, env);
+      withHookDbs(dbs, () => handleHook(AGENT, { ...raw, sessionId, directory: cwd }, env));
 
     function projectOf(): ProjectContext {
       project ??= resolveProject(AGENT, { env, argv: process.argv, cwd });
@@ -298,7 +303,12 @@ export default {
       });
     }
 
-    // 10. Context engine: context-mode does not own compaction (the host truncates); the engine is registered
+    // 10. gateway_stop: the host's long-running-resource cleanup hook (docs plugins/hooks/lifecycle.md); the
+    // OpenCode-2 onDispose equivalent of this entry. Close this load's hook store handles and the own-call
+    // journal there; closeHookDbs marks the handle set closed, so a later hook call opens a fresh handle.
+    api.on("gateway_stop", () => Promise.all([closeHookDbs(dbs), journal.close()]));
+
+    // 11. Context engine: context-mode does not own compaction (the host truncates); the engine is registered
     // so the host asks the right component and gets a no-op compact. OpenClaw's registry contract additionally
     // requires `info` (id + name) and `ingest`/`assemble` functions; without them the host degrades the engine
     // to "legacy" on every logical turn ("missing info, missing ingest(), missing assemble()"). context-mode

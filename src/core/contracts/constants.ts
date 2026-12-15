@@ -71,9 +71,13 @@ export function REPLACE_HANDLE_LINE(intent: string, handle: string, bytes: numbe
 // nothing, and JSON doubled every Windows backslash. Prompt words the file holds (D-HA-GEMINI-HINT-1) take the query,
 // with the ordered read as the note in brackets (D-1474-CALL-VERB-1). The selection keeps the budget of the path-query
 // line (dispatch), so the shown lines stay the same; the line is shorter than that line once the path is 9 B or more.
-export function REPLACE_READ_LINE(handle: string, bytes: number, prefix = "", asked = ""): string {
+// D-1526-READ-LINES-1 (#1526, ADR-0027 D2): the line names the file's line count, so the agent knows the shown lines are a
+// part of it: the ordered read gives all N lines. The count takes the place of the byte count and "in order", so the line
+// is never longer than the D-1480-STUB-READ-1 line (N has no more digits than the byte count).
+export function REPLACE_READ_LINE(handle: string, lines: number, prefix = "", asked = ""): string {
   const call = prefix + "ctx_search({queries:[" + JSON.stringify(asked) + "], source:" + JSON.stringify(handle) + "})";
-  return "Cut, " + bytes + " B, stored whole. Call " + call + (asked === "" ? " (in order)" : " ([\"\"] in order)");
+  const all = "all " + lines + (lines === 1 ? " line" : " lines");
+  return "Cut, stored whole. Call " + call + (asked === "" ? " (" + all + ")" : " ([\"\"]: " + all + ")");
 }
 // D-CC-POINTER-1 (#1342, ADR-0016 line 16): the handle line of a subagent replace in case B or C. It names no ctx
 // tool (the subagent cannot call one). It states the size and the short id; it names Read with offset and limit
@@ -168,7 +172,10 @@ export const HOOK_SPOOL_DIR = "pending"; // D-1401-SPOOL-1: <projectDir>/pending
 // D-1401-SPOOL-1: a claimed spool file older than this has no live drainer (the host killed it); another hook takes it.
 export const SPOOL_CLAIM_STALE_MS = 30000;
 // D-1401-SPOOL-1: the most time one hook spends writing spool files into the store; the rest waits for the next hook.
+// D-1536-HOOK-RUN-1: counted from the hook run's start, and one run always applies one piece.
 export const SPOOL_DRAIN_MS = 1000;
+// D-1536-SPOOL-PIECES-1: meta key + spool file name: a large spooled output's source id and how much of it landed.
+export const SPOOL_DONE_META_PREFIX = "spool_done:";
 export const DB_WAL_SUFFIX = "-wal"; // impl/02 §6.1 step 4, DEVIATIONS D-M1-T5-1: WAL sibling of context.db
 export const DB_SHM_SUFFIX = "-shm"; // impl/02 §6.1 step 4, DEVIATIONS D-M1-T5-1: shared-memory sibling of context.db
 export const DB_TMP_SUFFIX = ".tmp"; // DEVIATIONS D-M2-CI-3: private build name of a new context.db before linkSync publishes it
@@ -239,6 +246,18 @@ export const HOST_SESSION_ENV: Readonly<Partial<Record<string, string>>> = Objec
 // D-1411-ZCODE-SID-1: the _meta key a host uses for the session id its hooks receive, when it is not sessionId.
 // ZCode (zai-org/ZCode fec97590 mcpRequestMeta) sends _meta.session_id on every tools/call and sets no session env.
 export const HOST_SESSION_META: Readonly<Partial<Record<string, string>>> = Object.freeze({ zcode: "session_id" });
+// D-1531-CC-RESUME-SID-1 (#1531): the env var a host sets in its hook processes to its own pid, which is the MCP server's
+// parent (Claude Code 2.1.347: CLAUDE_PID, live probe). SessionStart records pid -> session under
+// <projectDir>/HOST_SESSIONS_DIR_NAME/<pid>HOST_SESSION_FILE_EXT (store/host-session.ts); the server reads its parent's record.
+// D-1532-HOST-MESSAGE-1 (#1532): the envelopes a host sends through its prompt hook as a message of its own, not one the
+// user typed (Claude Code 2.1.347 binary list; live: a background Bash or Agent end arrives as a whole <task-notification>).
+// A prompt that is one whole envelope of these tags is kept as a session source under the tag name, never a `prompt` row.
+export const HOST_MESSAGE_TAGS: Readonly<Partial<Record<string, readonly string[]>>> = Object.freeze({
+  "claude-code": Object.freeze(["task-notification", "agent-message", "cross-session-message", "system-reminder", "system-note", "relay", "wake"]),
+});
+export const HOST_PID_ENV: Readonly<Partial<Record<string, string>>> = Object.freeze({ "claude-code": "CLAUDE_PID" });
+export const HOST_SESSIONS_DIR_NAME = "hosts";
+export const HOST_SESSION_FILE_EXT = ".json";
 
 // Runtime
 export const NODE_MIN = "24.15.0"; // S-NODE
@@ -354,10 +373,12 @@ export const HOOK_FAIL_TOOLS = Object.freeze({
   fetch: Object.freeze(["WebFetch", "web_fetch", "fetch"]),
 });
 export function HOOK_FAIL_LINE(label: string, prefix: string): string { return `${DENY_PREFIX}the hook failed (${label}). Fix: run ${prefix}ctx_doctor.`; } // prefix: the host's own tool prefix (D-HL-NAMES-1)
+// D-1538-LITERAL-CALL-1 (#1538): each redirect shows one literal ctx_execute call that passes the schema as is, not the
+// signature form, which small models copied into the language field. Each text is no longer than before.
 export const HOOK_FAIL_REDIRECT = Object.freeze({
-  read: "Read the file in parts with offset and limit, or process it with ctx_execute(language, code); only what you print comes back.",
-  shell: "Run the command with ctx_execute(language, code) or ctx_batch instead; only the part that matches your intent comes back.",
-  grep: "Search with ctx_execute(language, code), or index the files with ctx_index and query them with ctx_search.",
+  read: 'Read it in parts with offset and limit, or call ctx_execute({language:"shell",code:"head -50 FILE"}); print only the answer.',
+  shell: 'Call ctx_execute({language:"shell",code:"ls"}) or ctx_batch instead; only the part that matches your intent comes back.',
+  grep: 'Call ctx_execute({language:"shell",code:"grep -rn x ."}), or ctx_index the files and query ctx_search.',
   fetch: "Index the URL with ctx_index and query it with ctx_search.",
 });
 export function D5_LAST_HOOK_ERROR(ts: string, stage: string, label: string): string { return `; last hook error ${ts} at ${stage} (${label}), stack in ${HOOK_ERROR_LOG_FILE}`; }
@@ -470,7 +491,7 @@ export const UNITS_ANCESTOR_FACTOR = 8; // D-UNITS-BOUND-1: ancestor copies per 
 // count, so a long prompt costs the same as a 64-word one (aron-intframe: prompt only 1 ms, 31/40 found).
 export const RECALL_QUERY_MAX_TERMS = 64;
 export const RECALL_UNIT_CANDIDATES = 64; // r3-ledger: line units read per recall query (one ranked FTS query)
-export const RECALL_RANK_MARGIN_MS = 1500; // D-1504-RECALL-ROOM-1: the unit ranking stops this long before HOOK_TIMEOUT_MS, counted from recall's start
+export const RECALL_RANK_MARGIN_MS = 1500; // D-1504-RECALL-ROOM-1: the unit ranking stops this long before HOOK_TIMEOUT_MS, counted from the hook run's start (D-1536-HOOK-RUN-1)
 export const RECALL_SEEN_META_PREFIX = "recall_seen:"; // meta key + session id: JSON seq list already injected
 export const RECALL_OPEN_TAG = "<context_mode_recall>";
 export const RECALL_CLOSE_TAG = "</context_mode_recall>";
@@ -650,8 +671,10 @@ export const D1_PRERELEASE_SEP = "-"; // 2.0.0-next.26: the text after "-" up to
 export const D1_DEFAULT_TAG = "latest"; // a version with no prerelease part
 export const GIT_LS_REMOTE = "ls-remote"; // git ls-remote --tags --refs <RELEASE_REPO_URL> v*
 // #1328 D-NODE-OLD-1: one text for cli, server (ctx_doctor D2), hook and setup; errors.ts NODE_TOO_OLD is the same line.
-export const D2_NODE_FIX = `nvm install ${NODE_MIN.split(".")[0]}, or install it from https://nodejs.org`;
-export function D2_NODE_DETAIL(version: string): string { return `Context Mode needs Node ${NODE_MIN} or newer; you have ${version}`; }
+// #1530 D-1530-NODE-FILE-1: the detail names the node file that runs; the fix names the steps that take effect (the server
+// and the hooks run on the node first on PATH, and a running server keeps its node until the agent starts it again).
+export const D2_NODE_FIX = `nvm install ${NODE_MIN.split(".")[0]}, or install it from https://nodejs.org; put it first on PATH, then restart the agent`;
+export function D2_NODE_DETAIL(version: string, file: string): string { return `Context Mode needs Node ${NODE_MIN} or newer; you have ${version} (${file})`; }
 export const D2_SQLITE_DETAIL = "node:sqlite failed to load";
 export const D2_SQLITE_FIX = "run ctx_doctor";
 export function D2_BUN_DETAIL(version: string): string { return `running under Bun ${version}`; }

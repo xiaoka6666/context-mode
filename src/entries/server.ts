@@ -7,9 +7,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CLIENT_CAPABILITIES_META_KEY, McpServer, inputRequired, inputResponse, type ServerContext, type StandardSchemaWithJSON } from "@modelcontextprotocol/server";
 import { serveStdio, type StdioServerHandle } from "@modelcontextprotocol/server/stdio";
+import { getAdapter } from "../adapters/table.ts";
 import { AGENT_IDS, type AgentId } from "../core/contracts/agents.ts";
 import {
-  HOST_SESSION_ENV, HOST_SESSION_META, INTERNAL_ERROR_LINE, NODE_MIN, OWNER_STOP_EXT, OWNERS_DIR_NAME, PROJECTS_DIR_NAME, RUN_SESSION_PREFIX, SERVER_KEY, TOOLS_TTL_MS,
+  HOST_PID_ENV, HOST_SESSION_ENV, HOST_SESSION_META, INTERNAL_ERROR_LINE, NODE_MIN, OWNER_STOP_EXT, OWNERS_DIR_NAME, PROJECTS_DIR_NAME, RUN_SESSION_PREFIX, SERVER_KEY, TOOLS_TTL_MS,
   UPGRADE_STOP_DELAY_MS, DOCTOR_TOOL_NAME, JOURNAL_SKIPPED_LINE, ROOTS_TIMEOUT_MS, VSCODE_WORKSPACE_VAR, WORKSPACE_FOLDER_FLAG,
 } from "../core/contracts/constants.ts";
 import { CtxError } from "../core/contracts/errors.ts";
@@ -22,6 +23,7 @@ import { resolveProject, resolveProjectFrom } from "../core/project/resolve.ts";
 import { unsupportedHostOf } from "../core/ops/unsupported-host.ts";
 import { retentionPlan, sweepDeadProjects } from "../core/store/cleanup.ts";
 import { closeDb, openDb } from "../core/store/db.ts";
+import { readHostSession } from "../core/store/host-session.ts";
 import { buildAfterReply, markRetention, settled } from "../core/store/deferred.ts";
 import { removeOwnerPid, writeOwnerPid } from "../core/store/owners.ts";
 import { z } from "zod/v4";
@@ -91,16 +93,35 @@ function metaNumber(meta: Record<string, unknown> | undefined, key: string): num
 // D-CR2-SID-1: _meta.sessionId, else the host's own _meta session key (D-1411-ZCODE-SID-1: zcode session_id), else the
 // session id the host put in the server env (the id its hooks journal under, so scope:"session" finds hook-indexed rows),
 // else the process-local mcp:<serverId>.
-export function sessionIdOf(meta: Record<string, unknown> | undefined, agent: AgentId | undefined, env: NodeJS.ProcessEnv, serverId: string): string {
+// D-1531-CC-RESUME-SID-1: before the env value, the session the host process that spawned this server named in its latest
+// SessionStart (`fromHostPid`, read only when no _meta key names one): after `claude --continue` or /clear the env value is
+// a session the hooks never journal under.
+export function sessionIdOf(meta: Record<string, unknown> | undefined, agent: AgentId | undefined, env: NodeJS.ProcessEnv, serverId: string,
+  fromHostPid?: () => string | undefined): string {
   const fromMeta = metaString(meta, "sessionId");
   if (fromMeta !== undefined) return fromMeta;
   const metaKey = agent === undefined ? undefined : HOST_SESSION_META[agent];
   const fromHostMeta = metaKey === undefined ? undefined : metaString(meta, metaKey);
   if (fromHostMeta !== undefined) return fromHostMeta;
+  const fromRecord = fromHostPid?.();
+  if (fromRecord !== undefined) return fromRecord;
   const key = agent === undefined ? undefined : HOST_SESSION_ENV[agent];
   const fromHost = key === undefined ? undefined : env[key];
   if (typeof fromHost === "string" && fromHost !== "") return fromHost;
   return RUN_SESSION_PREFIX + serverId;
+}
+
+// D-1531-CC-RESUME-SID-1: the record of this server's parent process (the host), written by its SessionStart hook after this
+// process started. No project (the handler reports that itself) or no record: undefined, and the env value applies.
+function hostPidSession(agent: AgentId | undefined, projectOf: () => ProjectContext): string | undefined {
+  if (agent === undefined || HOST_PID_ENV[agent] === undefined) return undefined;
+  let projectDir: string;
+  try {
+    projectDir = projectOf().projectDir;
+  } catch {
+    return undefined;
+  }
+  return readHostSession(projectDir, process.ppid, performance.timeOrigin);
 }
 
 // D-C166-NATIVE-CWD-1: a plugin host starts this server in the plugin dir (Codex mcp.json "cwd": "."), so the spawn cwd
@@ -369,11 +390,17 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
         return hostRoots.length === 0 ? undefined : hostRoots;
       };
       // §5 step 6a, 7a: resolved lazily, at most once per call, never cached across calls.
+      let cwd: string | undefined;
+      const cwdOf = (): string => (cwd ??= workspaceCwdOf(meta, process.cwd(), process.argv[1]));
+      // D-1529-PI-SERVER-CWD-1 (#1529): pi and omp declare pi:ctx.cwd; on the MCP route the dir the server works in is
+      // that ctx.cwd (the one source the hook path passes too). "" (the bundle dir) stays missing: NO_PROJECT.
+      const piSource = agent !== undefined && getAdapter(agent).projectSource === "pi:ctx.cwd";
+      const piCwdOf = (): string | undefined => (piSource && cwdOf() !== "" ? cwdOf() : undefined);
       let project: ProjectContext | undefined;
       const projectOf = (): ProjectContext => {
         // D-1458-ZED-CWD-1: a known MCP-only host (UNSUPPORTED_HOSTS, e.g. Zed) has no --agent; its project is the spawn folder.
         if (agent === undefined && unsupportedHostOf({ clientName: server.server.getClientVersion()?.name }) === undefined) throw new CtxError("NO_PROJECT", { kind: "--agent" });
-        const src = { env, argv: callArgv, cwd: workspaceCwdOf(meta, process.cwd(), process.argv[1]), piCwd: undefined };
+        const src = { env, argv: callArgv, cwd: cwdOf(), piCwd: piCwdOf() };
         project ??= agent === undefined ? resolveProjectFrom("spawn-cwd", "gemini", src) : resolveProject(agent, src);
         return project;
       };
@@ -382,10 +409,13 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
           return projectOf();
         },
         ...(agent === undefined ? {} : { agent }), // D-1410-DOCTOR-NO-PROJECT-1
+        get piCwd(): string | undefined {
+          return piCwdOf(); // D-1529-PI-SERVER-CWD-1: D7 compares the worktree against it (D-R38-PI-D7-1)
+        },
         get hostRoots(): readonly string[] | undefined {
           return hostRootsOf(); // D-1398-HOST-ROOTS-1, D-1436-CC-SCRATCHPAD-1
         },
-        sessionId: sessionIdOf(meta, agent, env, serverId),
+        sessionId: sessionIdOf(meta, agent, env, serverId, () => hostPidSession(agent, projectOf)),
         turn: metaNumber(meta, "turn") ?? 0,
         ...(agent === CC_AGENT && metaString(meta, CC_CALL_META) !== undefined ? { callId: metaString(meta, CC_CALL_META) } : {}),
         signal: req.mcpReq.signal,

@@ -580,6 +580,66 @@ describe("ADR-0007 call shape on every host", () => {
     await client.close();
   });
 
+  // #1531 (@BBQ4ever, Claude Code 2.1.347): on `claude --continue` (and `--resume` when the picker switches), Claude Code
+  // spawns the MCP server with CLAUDE_CODE_SESSION_ID set to a new, empty session id, then switches to the resumed one.
+  // Every hook of that process (SessionStart source "resume", UserPromptSubmit, PostToolUse) carries the resumed id in its
+  // payload and env, and CLAUDE_PID = the claude process, which is the MCP server's parent (live probe, 2.1.347). The
+  // tools/call _meta holds only claudecode/toolUseId and progressToken. ctx_resume({}) and ctx_search scope "session" read
+  // the session the hooks journal under; another Claude Code process in the same project keeps its own session.
+  test("#1531 claude-code: after --continue the server reads the session the hooks journal under, not the new empty one", async (t) => {
+    const home = join(root, "h1531");
+    const dir = join(home, "repo");
+    mkdirSync(dir, { recursive: true });
+    execFileSync("git", ["init", "-q", dir]);
+    const resumed = "eaf33cc9-6a19-4488-9f30-1271d0326a15";
+    const fresh = "fc288c84-40c2-458e-ae5d-0e537dd6daac";
+    const other = "6b1d0f3e-2c4a-4e9b-9a51-0d7c3e2f1a77";
+    const transcript = (sid) => join(home, ".claude", "projects", "-repo", sid + ".jsonl");
+    const hook = (claudePid, payload) => {
+      const r = spawnSync(process.execPath, [join(bundleDir, "hook.mjs"), "--agent", "claude-code"], {
+        cwd: dir, encoding: "utf8", input: JSON.stringify({ transcript_path: transcript(payload.session_id), cwd: dir, ...payload }),
+        env: { HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: dir, PATH: process.env.PATH ?? "", CLAUDECODE: "1",
+          CLAUDE_PID: String(claudePid), CLAUDE_CODE_SESSION_ID: payload.session_id, CLAUDE_CODE_ENTRYPOINT: "cli" },
+      });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    // run 1: a first claude process (another pid) starts the session and journals one prompt
+    const firstPid = process.pid + 1;
+    hook(firstPid, { session_id: resumed, hook_event_name: "SessionStart", source: "startup" });
+    hook(firstPid, { session_id: resumed, prompt_id: "p-1", permission_mode: "default", hook_event_name: "UserPromptSubmit", prompt: "rewrite the yakshaver parser" });
+    // run 2, `claude --continue`: this process is the claude process; its server env holds the new empty id
+    const client = spawnBundle(join(bundleDir, "server.mjs"), {
+      HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: dir, PATH: process.env.PATH ?? "", CLAUDECODE: "1",
+      CLAUDE_CODE_SESSION_ID: fresh, CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS: fresh, CLAUDE_CODE_ENTRYPOINT: "cli",
+    }, ["--agent", "claude-code"], { cwd: dir });
+    t.after(() => client.kill());
+    await client.request("server/discover", { _meta: CC_ENVELOPE });
+    hook(process.pid, { session_id: resumed, hook_event_name: "SessionStart", source: "resume", seconds_since_last_response: 1, context_tokens: 15, prompt_cache_likely_expired: false, estimated_cache_write_usd: 0.0001 });
+    hook(process.pid, { session_id: resumed, prompt_id: "p-2", permission_mode: "default", hook_event_name: "UserPromptSubmit", prompt: "now add the wombat fixtures" });
+    const big = Array.from({ length: 300 }, (_, i) => `commit ${i.toString(16).padStart(40, "0")} r1531 line ${i}`).join("\n");
+    hook(process.pid, { session_id: resumed, permission_mode: "default", hook_event_name: "PostToolUse", tool_name: "Bash",
+      tool_input: { command: "git log" }, tool_use_id: "toolu_3", tool_response: { stdout: big, stderr: "", interrupted: false, isImage: false } });
+    // a second Claude Code process in the same project starts its own session
+    hook(process.ppid, { session_id: other, hook_event_name: "SessionStart", source: "startup" });
+    hook(process.ppid, { session_id: other, prompt_id: "p-3", permission_mode: "default", hook_event_name: "UserPromptSubmit", prompt: "bump the kestrel dependency" });
+    let n = 4;
+    const call = (name, args) => client.request("tools/call", { name, arguments: args, _meta: { "claudecode/toolUseId": "toolu_" + n++, progressToken: n } });
+    let text = "";
+    for (const end = Date.now() + 5000; ;) {
+      text = (await call("ctx_resume", {})).content[0].text;
+      if (text.includes("wombat fixtures") || Date.now() > end) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.notEqual(text, C.RESUME_EMPTY_LINE, "ctx_resume({}) read the new empty session");
+    assert.ok(text.includes('session="' + resumed + '"'), text);
+    assert.ok(text.includes("now add the wombat fixtures") && text.includes("rewrite the yakshaver parser"), text);
+    assert.ok(!text.includes("kestrel"), "another process's session: " + text);
+    const hit = await call("ctx_search", { queries: ["r1531 line 255"], scope: "session" });
+    assert.notEqual(hit.isError, true, hit.content[0].text);
+    assert.ok(hit.content[0].text.includes("r1531 line 255"), hit.content[0].text);
+    await client.close();
+  });
+
   // #1457 follow-up 2, reported by @Lcstyle: the hooks leave a store from <= 2.2.13 at version 9 (D-1457-HOOK-DEFER-3),
   // and the server ran the v10 step (CREATE INDEX idx_events_session_seq_state, about 30 s once on a 113k-row store) in
   // the journal open of its first ctx_* call, on its main thread: that reply and every other request waited, and the
@@ -980,6 +1040,45 @@ describe("ADR-0007 call shape on every host", () => {
     const r = await zedRun(client);
     assert.notEqual(r.isError, true, r.content[0].text);
     assert.ok(r.content[0].text.includes("zed-1458-ok"), r.content[0].text);
+    await client.close();
+  });
+
+  // #1529 (@GratefulDave, 2.2.20, darwin-arm64): `context-mode server --agent omp` (and --agent pi), started in the git
+  // workspace, answered every tool call with "Project source pi:ctx.cwd is missing. Fix: run ctx_doctor." (58 B), and
+  // ctx_doctor D7 said FAIL. pi and omp declare pi:ctx.cwd (ADR-0026; docs/architecture/modules/02-store.md project source
+  // table). On the MCP route the dir the server works in is workspaceCwdOf (the host's _meta workspace, else the spawn cwd,
+  // never the bundle dir), the same one source the hook path passes as piCwd (D-HA-PI-PROJECT-1); D7 compares the project
+  // worktree against it (D-R38-PI-D7-1). A server spawned in its own bundle dir still has no project.
+  const hello1529 = async (client, agent) => {
+    await client.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: agent, version: "0" } });
+    client.notify("notifications/initialized");
+  };
+  for (const agent of ["omp", "pi"]) {
+    test(`[#1529] ${agent}: a server started in the workspace resolves the project: ctx_doctor D7 PASS and ctx_index answers`, { timeout: 60000 }, async (t) => {
+      const work = join(root, `ws-1529-${agent}`);
+      mkdirSync(work);
+      execFileSync("git", ["init", "-q", work]);
+      writeFileSync(join(work, "notes-1529.md"), "# Notes\nthe workspace file of #1529\n");
+      const client = spawnBundle(join(bundleDir, "server.mjs"), { HOME: root, USERPROFILE: root, PATH: process.env.PATH ?? "" }, ["--agent", agent], { cwd: work });
+      t.after(() => client.kill());
+      await hello1529(client, agent);
+      const doc = await client.request("tools/call", { name: "ctx_doctor", arguments: {} });
+      const report = doc.content[0].text;
+      assert.ok(report.includes("| D7 project and worktree | PASS |"), `D7 passes for the workspace the server runs in:\n${report}`);
+      assert.ok(!report.includes("pi:ctx.cwd is missing"), report);
+      const idx = await client.request("tools/call", { name: "ctx_index", arguments: { path: "notes-1529.md" } });
+      assert.notEqual(idx.isError, true, idx.content[0].text);
+      await client.close();
+    });
+  }
+
+  test("[#1529] omp: a server spawned in its own bundle dir has no project: NO_PROJECT, never the plugin dir as a project", { timeout: 60000 }, async (t) => {
+    const client = spawnBundle(join(bundleDir, "server.mjs"), { HOME: root, USERPROFILE: root, PATH: process.env.PATH ?? "" }, ["--agent", "omp"], { cwd: bundleDir });
+    t.after(() => client.kill());
+    await hello1529(client, "omp");
+    const idx = await client.request("tools/call", { name: "ctx_index", arguments: { content: "one line", source: "t-1529" } });
+    assert.equal(idx.isError, true, idx.content[0].text);
+    assert.equal(idx.content[0].text, ERROR_TEXT.NO_PROJECT.replace("<kind>", "pi:ctx.cwd"));
     await client.close();
   });
 

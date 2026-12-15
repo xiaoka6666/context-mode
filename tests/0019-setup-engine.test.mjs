@@ -266,7 +266,7 @@ rl.on("line", (l) => {
     const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r1", nodeVersion: "v23.9.0" });
     assert.equal(res.exitCode, 1);
     assert.deepEqual(res.agents, []);
-    assert.equal(res.error, "Context Mode needs Node 24.15.0 or newer; you have v23.9.0. Fix: nvm install 24, or install it from https://nodejs.org.");
+    assert.equal(res.error, `Context Mode needs Node 24.15.0 or newer; you have v23.9.0 (${process.execPath}). Fix: nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent.`);
     assert.equal(readFileSync(codexToml, "utf8"), CODEX_V1);
     assert.equal(existsSync(path.join(s.home, ".context-mode")), false, "no backup, no lock");
   });
@@ -281,7 +281,7 @@ rl.on("line", (l) => {
     const res = await runSetup({ home: s.home, pkgDir, env, agents: ["codex"], runId: "r1" });
     const codex = res.agents.find((a) => a.id === "codex");
     assert.equal(codex.status, "FAIL", JSON.stringify(res, null, 2));
-    assert.ok(codex.reason.includes("mcp: Node too old: Context Mode needs Node 24.15.0 or newer; you have v23.9.0. Fix: nvm install 24"), codex.reason);
+    assert.ok(codex.reason.includes(`mcp: Node too old: Context Mode needs Node 24.15.0 or newer; you have v23.9.0 (${NODE}). Fix: nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent`), codex.reason);
     assert.ok(!codex.reason.includes("tools/list returned"), codex.reason);
   });
 
@@ -1509,6 +1509,86 @@ exit 1`);
     assert.ok(doc.reason.includes("npm install -g @github/copilot"), doc.reason);
   });
 
+  // #1537 (darwin-arm64, 2.2.20): "gemini extensions link <pkg> --consent exited 1: Options: ..." (rolled back), host
+  // /opt/homebrew/bin/gemini 0.1.9. Live in a temp HOME (npm pack, yargs builder of commands/extensions/link.js): Gemini
+  // CLI 0.1.9 has no `extensions` command (every subcommand gets its top-level usage and "Unknown arguments", exit 1, and
+  // `extensions link --help` prints that top-level help, exit 0); 0.4.0 adds `extensions link`, 0.20.0 adds its --consent
+  // (0.19.4: "Unknown argument: consent" and the link usage, exit 1). Extension hooks load from 0.21.0, so a link
+  // without --consent on an older Gemini is MCP only. Setup keeps --consent, reads the host's own `extensions link --help`
+  // Options list after the link exit, and names Gemini's update in its own installer (Homebrew: brew upgrade gemini-cli).
+  // Text below: the real 0.1.9 and 0.19.4 output under LANG=C (D-SETUP-HOST-BROKEN-1).
+  const GEMINI_0_1_9_HELP = ["Options:", "  -m, --model                    Model      [string] [default: \"gemini-2.5-pro\"]",
+    "  -p, --prompt                   Prompt. Appended to input on stdin (if any).", "                                                                        [string]",
+    "  -s, --sandbox                  Run in sandbox?                       [boolean]", "      --sandbox-image            Sandbox image URI.                     [string]",
+    "  -d, --debug                    Run in debug mode?   [boolean] [default: false]", "  -a, --all_files                Include ALL files in context?",
+    "                                                      [boolean] [default: false]", "      --show_memory_usage        Show memory usage in status bar",
+    "                                                      [boolean] [default: false]", "  -y, --yolo                     Automatically accept all actions (aka YOLO",
+    "                                 mode, see", "                                 https://www.youtube.com/watch?v=xvFZjo5PgG0 for",
+    "                                 more details)?       [boolean] [default: false]", "      --telemetry                Enable telemetry? This flag specifically",
+    "                                 controls if telemetry is sent. Other", "                                 --telemetry-* flags set specific values but do",
+    "                                 not enable telemetry on their own.    [boolean]", "      --telemetry-target         Set the telemetry target (local or gcp).",
+    "                                 Overrides settings files.", "                                              [string] [choices: \"local\", \"gcp\"]",
+    "      --telemetry-otlp-endpoint  Set the OTLP endpoint for telemetry. Overrides", "                                 environment variables and settings files.",
+    "                                                                        [string]", "      --telemetry-log-prompts    Enable or disable logging of user prompts for",
+    "                                 telemetry. Overrides settings files.  [boolean]", "  -c, --checkpointing            Enables checkpointing of file edits",
+    "                                                      [boolean] [default: false]", "  -v, --version                  Show version number                   [boolean]",
+    "  -h, --help                     Show help                             [boolean]"].join("\n");
+  const GEMINI_0_19_4_LINK_HELP = ["gemini extensions link <path>", "", "Links an extension from a local path. Updates made to the local path will always be reflected.", "",
+    "Positionals:", "  path  The name of the extension to link.  [string] [required]", "", "Options:",
+    "  -d, --debug  Run in debug mode?  [boolean] [default: false]", "  -h, --help   Show help  [boolean]"].join("\n");
+  /** A Gemini CLI of `version` that answers as the real one did; `link --help` and `link --consent` per its version. */
+  function oldGemini(s, version, dir, log) {
+    const said = (name, text) => put(path.join(s.root, `gemini-${version}.${name}`), text + "\n");
+    const old = version === "0.1.9";
+    const help = said("help", old ? GEMINI_0_1_9_HELP : GEMINI_0_19_4_LINK_HELP);
+    const link = said("link", old ? `${GEMINI_0_1_9_HELP}\n\nUnknown arguments: consent, extensions, link, ${s.pkgDir}` : `Unknown argument: consent\n${GEMINI_0_19_4_LINK_HELP}`);
+    const list = old ? said("list", `${GEMINI_0_1_9_HELP}\n\nUnknown arguments: extensions, list`) : undefined;
+    const file = put(path.join(s.root, ...dir), `#!/bin/sh
+echo "$@" >> "${log}"
+case "$*" in
+  "--version") echo "${version}" ;;
+  "extensions link --help") cat "${help}" ;;
+  "extensions link "*) cat "${link}" >&2; exit 1 ;;
+  "extensions list") ${list ? `cat "${list}" >&2; exit 1` : `echo "No extensions installed."`} ;;
+esac
+exit 0
+`);
+    chmodSync(file, 0o755);
+    const bin = path.join(s.root, "launch");
+    mkdirSync(bin, { recursive: true });
+    symlinkSync(file, path.join(bin, "gemini")); // Homebrew: <prefix>/bin/gemini -> ../Cellar/gemini-cli/<v>/...
+    return { ...s.env, PATH: [bin, s.env.PATH].join(path.delimiter) };
+  }
+  const HOMEBREW_GEMINI = (v) => ["homebrew", "Cellar", "gemini-cli", v, "libexec", "lib", "node_modules", "@google", "gemini-cli", "dist", "index.js"];
+  const NPM_GEMINI = ["npm", "lib", "node_modules", "@google", "gemini-cli", "dist", "index.js"];
+  const OLD_GEMINIS = [
+    ["0.1.9", "Homebrew", HOMEBREW_GEMINI("0.1.9"), "brew upgrade gemini-cli"],
+    ["0.1.9", "npm", NPM_GEMINI, "npm install -g @google/gemini-cli@latest"],
+    ["0.19.4", "npm", NPM_GEMINI, "npm install -g @google/gemini-cli@latest"],
+  ];
+  for (const [version, via, dir, fix] of OLD_GEMINIS) {
+    test(`[#1537] setup: a Gemini CLI ${version} (${via}) with no extensions link --consent is SKIPPED with ${fix}, its version named, --consent kept, nothing written (D-SETUP-HOST-BROKEN-1)`, SKIP_SH_1413, async (t) => {
+      const s = sandbox(t);
+      const log = path.join(s.root, "gemini.log");
+      const env = oldGemini(s, version, dir, log);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env, agents: ["gemini"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+      assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+      assert.ok(a.reason.startsWith(`gemini needs an update for gemini extensions link --consent: run ${fix}`), a.reason);
+      assert.ok(a.reason.includes(`gemini ${version}`), `the reason names the Gemini version: ${a.reason}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(path.join(s.home, ".gemini")), false, "nothing written for a Gemini with no extensions link --consent");
+      const links = readFileSync(log, "utf8").split("\n").filter((l) => l.startsWith("extensions link ") && l !== "extensions link --help");
+      // 0.1.9: its list already shows no extensions command, so setup stops there; 0.19.4 lists, so setup links once.
+      assert.deepEqual(links, version === "0.1.9" ? [] : [`extensions link ${s.pkgDir} --consent`], "setup keeps --consent: a link without it loads no extension hooks on that Gemini");
+      if (version !== "0.1.9") return; // 0.19.4 lists its extensions; doctor says "not set up" and setup names the update
+      const doc = (await runDoctor({ home: s.home, pkgDir: s.pkgDir, env, agents: ["gemini"] })).agents[0];
+      assert.equal(doc.status, "SKIPPED", JSON.stringify(doc, null, 2));
+      assert.ok(doc.reason.startsWith(`gemini needs an update for gemini extensions link --consent: run ${fix}`), doc.reason);
+    });
+  }
+
   // D-SETUP-COPILOT-SHIM-1 (#1360, dup #1361): VS Code puts its own `copilot` launcher on PATH (microsoft/vscode
   // copilot_shim, Linux /usr/bin/copilot). With no Copilot CLI installed and no terminal it prints "GitHub Copilot CLI
   // was not found. ..." and exits 127 (app.rs l.42, l.485). That is a missing host, not a setup fault of ours: SKIPPED
@@ -1615,6 +1695,44 @@ exit 0`);
       const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["omp"] });
       assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
       assert.ok(doc.agents[0].reason.includes("run bun upgrade"), doc.agents[0].reason);
+    }
+  });
+
+  // #1535 (qwen 1.0.0-preview.2, win32-x64, 2.2.20, fingerprint de0a04974b61): setup said "qwen FAIL (rolled back) | qwen
+  // extensions link <pkg> exited 1: Main model "qfmodel" of provider "qoder" not found in its catalog. ... Run /auth to
+  // sign in again, or /model to choose another model.", and its fix line was setup again (a loop). qwen's harness checks its
+  // own model settings before the command runs (ModelNotAvailableError, QwenLM/qwen-code packages/harness/core/src/provider/
+  // impl/modelProviderManager.ts) and names its own fix. That is a host requirement with the host's own fix, so setup and
+  // doctor report SKIPPED with that fix first and the host's line (D-SETUP-HOST-BROKEN-1, as D-1467-OMP-BUN-1), and write
+  // nothing. Both shapes: every qwen command stops on the check, or only `extensions link` does (the reporter's run).
+  test("[#1535] setup and doctor: a qwen whose model is not in its catalog is SKIPPED with qwen's own /model fix and its line, nothing written (D-SETUP-HOST-BROKEN-1)", SKIP_SH_1413, async (t) => {
+    const CATALOG = 'Main model "qfmodel" of provider "qoder" not found in its catalog. Current settings: security.auth.selectedType="qoder-oauth", model.name="qfmodel". Run /auth to sign in again, or /model to choose another model.';
+    const crash = (s) => { const f = path.join(s.root, "qwen.catalog"); writeFileSync(f, CATALOG + "\n"); return `cat "${f}" >&2; exit 1`; };
+    for (const list of ["crash", "empty"]) {
+      const s = sandbox(t);
+      const log = path.join(s.root, "qwen.log");
+      const stop = crash(s);
+      for (const f of ["qwen-extension.json", path.join("hooks", "qwen.json")]) put(path.join(s.pkgDir, f), readFileSync(path.join(import.meta.dirname, "..", f), "utf8"));
+      fakeBin(s.root, "qwen", `echo "$@" >> "${log}"
+case "$1 $2" in
+  "--version ") echo "1.0.0-preview.2" ;;
+  "extensions list") ${list === "crash" ? stop : 'echo "No extensions installed."'} ;;
+  *) ${stop} ;;
+esac
+exit 0`);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["qwen"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", `${list}: ${JSON.stringify(a, null, 2)}`);
+      assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+      assert.ok(a.reason.startsWith("qwen needs a model from its catalog: run qwen, then /model"), a.reason);
+      assert.ok(a.reason.includes('Main model "qfmodel" of provider "qoder" not found in its catalog'), `the reason holds qwen's own line: ${a.reason}`);
+      assert.equal(a.fix, undefined, `no setup fix line, setup again would loop: ${a.fix}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(path.join(s.home, ".qwen", "extensions", "context-mode")), false, "nothing written for a host that stops on its own settings");
+      if (list === "empty") continue;
+      const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["qwen"] });
+      assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+      assert.ok(doc.agents[0].reason.startsWith("qwen needs a model from its catalog: run qwen, then /model"), doc.agents[0].reason);
     }
   });
 

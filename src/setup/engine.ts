@@ -1,7 +1,7 @@
 // src/setup/engine.ts
 // ADR-0019 section 3 steps: preflight, detect, plan, apply, verify, rollback per agent, summary. No UI here.
 // Owner decisions D3 (hook overhead budget) and D4 (v1 forms replaced by the absolute form).
-import { geminiSettingsGate } from "./gemini-gate.ts";
+import { GEMINI_HOOKS_FROM, geminiLoadsExtensionHooks, geminiSettingsGate } from "./gemini-gate.ts";
 import { zcodeConfigGate } from "./zcode-gate.ts";
 import { piInstalledIn, piSettingsGate, piUserSettings } from "./pi-gate.ts";
 import { vscodeSettingsGate } from "./vscode-gate.ts";
@@ -26,7 +26,7 @@ import { liveClaudeInstall } from "../core/ops/plugin-root.ts";
 import { channelOf, compareVersions } from "../core/ops/doctor-env.ts";
 import { isNativeOpencodeEntry, opencodeMcpOwn, OPENCODE_PACKAGE_DIR_HINT, opencodeDirPlugin, opencodeDirPlugins, opencodePluginDirs, opencodeProjectDir } from "../core/ops/doctor-config.ts";
 import { atomicWriteFile, renameWithRetry, unlinkWithRetry } from "../core/ops/atomic-file.ts";
-import { editHostConfigText, hostConfigValueAt, parseHostConfig } from "../core/ops/host-config.ts";
+import { editHostConfigText, hostConfigValueAt, parseHostConfig, parseReason } from "../core/ops/host-config.ts";
 import { OMP_DISABLED_SERVERS_KEY, ompImportFiles, ompImportsUs } from "../core/ops/omp-import.ts";
 import { hostLayout, hostText, withLayout } from "../core/ops/host-text.ts";
 import { AGENT_FLAG, BACKUP_DIR, COMMAND_SKILLS, HOOK_BUNDLE, SERVER_BUNDLE, LOCK_FILE, SKILL_FILE, assertWritable, buildRegistry, configEdits, hookCommandString, renderSkill } from "./registry.ts";
@@ -123,13 +123,18 @@ function isNativeLauncher(head: Buffer): boolean {
   try { return statSync(last[1]).isFile() && hasNativeMagic(fileHead(realpathSync(last[1]), 4)); } catch { return false; }
 }
 
-/** Name of the nearest package.json at or above dir, or undefined when there is none. */
-function owningPackage(dir: string): string | undefined {
+/** The nearest package.json at or above dir, parsed, or undefined when there is none or it does not parse. */
+function owningPackageJson(dir: string): { name?: unknown; version?: unknown } | undefined {
   for (let d = dir; ; d = path.dirname(d)) {
     const f = path.join(d, "package.json");
-    if (existsSync(f)) { try { return String(JSON.parse(hostText(readFileSync(f, "utf8"))).name); } catch { return undefined; } }
+    if (existsSync(f)) { try { return JSON.parse(hostText(readFileSync(f, "utf8"))) ?? undefined; } catch { return undefined; } }
     if (path.dirname(d) === d) return undefined;
   }
+}
+/** Name of the nearest package.json at or above dir, or undefined when there is none. */
+function owningPackage(dir: string): string | undefined {
+  const pkg = owningPackageJson(dir);
+  return pkg === undefined ? undefined : String(pkg.name);
 }
 
 /** The host CLI file setup runs. An agent with no REAL_HOST row: the first PATH hit. claude: the first PATH candidate
@@ -190,7 +195,7 @@ function p95(xs: number[]): number {
 // The agent id is not repeated here: the CLI lines already start with it (`FAIL <id>: <reason>. Fix: ...`).
 // #1468: the parser's own line, column and reason go in the line, so the user finds the spot without a TOML/JSON tool.
 function parseFail(_row: CheckRow, file: string, cause?: unknown): string {
-  const detail = cause instanceof CtxError ? cause.vars.detail : cause instanceof SyntaxError ? cause.message : undefined;
+  const detail = cause instanceof CtxError ? cause.vars.detail : cause instanceof SyntaxError ? parseReason(cause) : undefined; // #1527
   return `${file} does not parse${detail === undefined ? "" : ` (${detail})`}; left as is. Fix the file, then re-run setup`;
 }
 
@@ -597,7 +602,12 @@ const HOST_BROKEN: Partial<Record<string, readonly { text: string; prefix: strin
     { text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @google/gemini-cli@latest" },
     { text: "Cannot find package", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @google/gemini-cli@latest" },
   ],
-  qwen: [{ text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @qwen-code/qwen-code@latest" }],
+  // #1535 D-1535-QWEN-CATALOG-1: qwen 1.0 checks its model settings before a command runs (ModelNotAvailableError): "Main
+  // model ... not found in its catalog. ... Run /auth to sign in again, or /model to choose another model.", exit 1.
+  qwen: [
+    { text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @qwen-code/qwen-code@latest" },
+    { text: "not found in its catalog", prefix: "qwen needs a model from its catalog: run ", fix: "qwen, then /model" },
+  ],
 };
 const NPM_GLOBAL_ADD = "npm install -g ";
 const BUN_GLOBAL_ADD = "bun add -g ";
@@ -612,6 +622,60 @@ function hostBroken(bin: string, out: string, env: SetupContext["env"]): string 
   if (!b) return undefined;
   const lines = out.trim().split("\n");
   return `${b.prefix}${nativeFix(b.fix, hostBin(bin, env).file)} (${(lines.find((l) => l.includes(b.text)) ?? lines[0]).trim()})`;
+}
+
+/** #1537 D-1537-GEMINI-OLD-1: Gemini CLI 0.1.9 has no `extensions` command, 0.4.0 adds `extensions link`, 0.20.0 adds its
+ *  --consent (yargs builder of commands/extensions/link.js), and extension hooks load from 0.21.0. Setup keeps --consent:
+ *  a link without it is MCP only. A host whose own `<cmd> --help` shows no `<cmd> <` usage line, or no Options entry for a
+ *  flag setup passes, needs its update first; the fix follows its installer (Homebrew Cellar, Bun, else npm). */
+const HOST_UPDATE: Partial<Record<string, { words: number; fix: string; brew: string }>> = {
+  gemini: { words: 2, fix: "npm install -g @google/gemini-cli@latest", brew: "brew upgrade gemini-cli" },
+};
+const BREW_CELLAR_DIR = "Cellar";
+/** The option names of a yargs help text: each line that starts with "-", up to its first double space ("-d, --debug"). */
+function helpOptions(help: string): Set<string> {
+  const names = new Set<string>();
+  for (const line of help.split("\n")) {
+    const t = line.trim();
+    if (!t.startsWith("-")) continue;
+    for (const n of t.split("  ")[0].split(",")) names.add(n.trim().split(" ")[0]);
+  }
+  return names;
+}
+/** One SKIPPED line when the host's own help for `args` lacks the command or a flag in it; undefined when it has both or
+ *  gives no help text. Read only after the host gave a non-zero exit, so a working host runs no extra command. */
+function hostNeedsUpdate(bin: string, args: readonly string[] | undefined, env: SetupContext["env"]): string | undefined {
+  const u = HOST_UPDATE[bin];
+  if (!u || !args) return undefined;
+  const cmd = args.slice(0, u.words).join(" ");
+  const h = runBin(bin, [...args.slice(0, u.words), "--help"], env);
+  if (h.status !== 0) return undefined;
+  const help = `${h.stdout}${h.stderr}`;
+  const has = help.split("\n").some((l) => l.includes(`${bin} ${cmd} <`));
+  const options = helpOptions(help);
+  if (!options.has("--help")) return undefined; // no yargs help text: nothing to read the command from
+  const missing = args.filter((a) => a.startsWith("--") && !(has && options.has(a)));
+  if (has && !missing.length) return undefined;
+  const file = hostBin(bin, env).file;
+  const v = runBin(bin, ["--version"], env);
+  const version = v.status === 0 ? `${v.stdout}`.trim().split("\n")[0] : "";
+  const used = [bin, cmd, ...args.filter((a) => a.startsWith("--"))].join(" ");
+  return `${bin} needs an update for ${used}: run ${hostUpdateFix(u, file)} (${[`${bin} ${version}`.trim(), file].filter(Boolean).join(" at ")})`;
+}
+/** The host's own update line, by its installer: Homebrew Cellar, Bun, else npm. */
+function hostUpdateFix(u: { fix: string; brew: string }, file: string | undefined): string {
+  const brew = file !== undefined && realpathSync(file).split(path.sep).includes(BREW_CELLAR_DIR);
+  return brew ? u.brew : nativeFix(u.fix, file);
+}
+
+const GEMINI_PKG = "@google/gemini-cli";
+/** #1539 D-1539-GEMINI-HOOK-KEYS-1: the version in the @google/gemini-cli package.json that owns the resolved gemini file
+ *  (npm and Homebrew both link bin/gemini into that package). No process runs; undefined when the file has no such owner. */
+function geminiVersion(file: string | undefined): string | undefined {
+  if (file === undefined) return undefined;
+  let pkg;
+  try { pkg = owningPackageJson(path.dirname(realpathSync(file))); } catch { return undefined; }
+  return pkg?.name === GEMINI_PKG && typeof pkg.version === "string" ? pkg.version : undefined;
 }
 
 /** D-1413-CODEX-LIST-1 (#1413), codex-rs/cli/src/mcp_cmd.rs run_get: `codex mcp get <name> --json` prints the server
@@ -729,6 +793,9 @@ function listState(row: CheckRow, ctx: SetupContext): ListState {
   // #1475 D-1475-HOST-NO-START-1: a host that cannot start found nothing; its own cause line and fix are the answer.
   const broken = r.status === 0 ? undefined : hostBroken(l.bin, out, env);
   if (broken) return { check: { name: "list", ok: false, detail: broken }, status: undefined, broken };
+  // #1537 D-1537-GEMINI-OLD-1: a list that exits non-zero on a host with no install command names the host's update.
+  const old = r.status === 0 ? undefined : hostNeedsUpdate(l.bin, row.cli?.install[0], env);
+  if (old) return { check: { name: "list", ok: false, detail: old }, status: undefined, broken: old };
   if (l.reader === "codex-mcp-get") return { check: codexGetCheck(what, r), status: undefined };
   // #1428 D-1428-GEMINI-LINK-LIST-1 (as D-1386-OC-LIST-EXIT-1): no list says nothing about our entry. The list check is a
   // WARN that quotes gemini's own lines; hook-registered reads the link on disk. A list without our entry stays red.
@@ -836,7 +903,7 @@ function copyWarn(row: CheckRow, pkgDir: string, refreshNotes: string[]): Check 
 function degradedDetail(node: string, env: SetupContext["env"]): string {
   const r = spawnSync(node, ["-p", "process.version"], { env, encoding: "utf8", timeout: VERIFY_TIMEOUT_MS, windowsHide: true });
   const v = `${r.stdout ?? ""}`.trim();
-  if (v && nodeTooOld(v)) return `Node too old: ${D2_NODE_DETAIL(v)}. Fix: ${D2_NODE_FIX}`;
+  if (v && nodeTooOld(v)) return `Node too old: ${D2_NODE_DETAIL(v, node)}. Fix: ${D2_NODE_FIX}`;
   return `only ctx_doctor is served: ${D2_SQLITE_DETAIL} under ${node}${v ? ` ${v}` : ""}. Fix: ${D2_SQLITE_FIX}`;
 }
 
@@ -1375,8 +1442,14 @@ function geminiGate(n: NativePlugin, ctx: SetupContext, workspaceOff: boolean): 
     return qwenHooksOff(ctx.env, ctx.home, process.cwd());
   }
   if (n.bin !== "gemini") return undefined;
+  const file = hostBin(n.bin, ctx.env).file;
+  const version = geminiVersion(file);
+  const update = HOST_UPDATE[n.bin];
+  if (version !== undefined && update && !geminiLoadsExtensionHooks(version)) {
+    return `gemini ${version} runs extension hooks from ${GEMINI_HOOKS_FROM} on: run ${hostUpdateFix(update, file)} (gemini ${version} at ${file})`;
+  }
   if (workspaceOff && n.enable) return `gemini lists context-mode disabled for this workspace, so it runs no hook; run ${n.bin} ${n.enable.join(" ")} --scope workspace`;
-  return geminiSettingsGate(ctx.env, ctx.home, process.cwd());
+  return geminiSettingsGate(ctx.env, ctx.home, process.cwd(), version);
 }
 
 /** hook-registered says FAIL when a host setting stops the installed hooks. */
@@ -1697,7 +1770,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   // preflight. #1328 D-NODE-OLD-1: Node first. Below NODE_MIN the server serves only ctx_doctor, so every agent
   // would fail verify and roll back; one line names the cause and the fix instead.
   const nodeVersion = opts.nodeVersion ?? process.version;
-  if (nodeTooOld(nodeVersion)) return { exitCode: 1, agents: [], error: formatError("NODE_TOO_OLD", { v: nodeVersion }) };
+  if (nodeTooOld(nodeVersion)) return { exitCode: 1, agents: [], error: formatError("NODE_TOO_OLD", { v: nodeVersion, file: process.execPath }) };
   for (const f of ["server.mjs", "hook.mjs"]) {
     if (!existsSync(path.join(ctx.pkgDir, f))) return { exitCode: 1, agents: [], error: `preflight: ${path.join(ctx.pkgDir, f)} is missing` };
   }
@@ -1781,7 +1854,10 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
     for (const args of plan.cli) {
       const back = row.cli!.undoOf?.(args); // #1519 D-1519-CC-MARKET-UNDO-1: read before the command changes what it reads
       const r = runBin(row.cli!.bin, args, ctx.env, row.cli!.input ?? "", INSTALL_TIMEOUT_MS);
-      if (!installExitOk(r.status, r.status === WIN_EXIT_CRASH && listCheck(row, ctx)?.ok === true)) throw new Error(installExitLine(row.cli!.bin, res.bin, args, r, ctx.env));
+      if (!installExitOk(r.status, r.status === WIN_EXIT_CRASH && listCheck(row, ctx)?.ok === true)) {
+        down = hostNeedsUpdate(row.cli!.bin, args, ctx.env); // #1537 D-1537-GEMINI-OLD-1
+        throw new Error(installExitLine(row.cli!.bin, res.bin, args, r, ctx.env));
+      }
       if (back) run.record({ agent: row.id, undo: { bin: row.cli!.bin, args: back } });
     }
     if (plan.cli.length) for (const args of row.cli!.remove) run.record({ agent: row.id, undo: { bin: row.cli!.bin, args } });
@@ -1796,6 +1872,8 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
     }
     res.changes.push(...await enableCopilotHooks(row, ctx, run));
     res.checks = await verifyRow(row, ctx, verifyList);
+    // #1539: a first link goes through this path, not nativeResult, so the gemini gate reads the version and keys here too.
+    if (row.nativePlugin?.bin === "gemini") res.checks = withHookGate(res.checks, geminiGate(row.nativePlugin, ctx, false));
     if (plan.refresh.length) { // the re-check: a copy that is still old after the host's update
       const w = copyWarn(row, ctx.pkgDir, refreshNotes);
       if (w) res.checks = res.checks.map((c) => (c.name === "copy" ? w : c));

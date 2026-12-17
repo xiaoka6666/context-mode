@@ -13,6 +13,7 @@
     "main",
     "name",
     "omp",
+    "openclaw",
     "pi",
     "repository",
     "type",
@@ -25,7 +26,7 @@
     "bugs": {
       "url": "https://github.com/mksglu/context-mode/issues"
     },
-    "description": "Context window saver for 11 coding agents. Local and free: sandboxed code execution, FTS5 search, session continuity.",
+    "description": "Context window saver for 12 coding agents. Local and free: sandboxed code execution, FTS5 search, session continuity.",
     "engines": {
       "node": ">=24.15.0"
     },
@@ -48,6 +49,7 @@
       "hook.mjs",
       "hooks",
       "omp",
+      "openclaw",
       "opencode",
       "pi",
       "qwen-extension.json",
@@ -69,6 +71,7 @@
       "kiro",
       "zcode",
       "omp",
+      "openclaw",
       "mcp",
       "context-window",
       "sandbox",
@@ -81,6 +84,11 @@
     "omp": {
       "extensions": [
         "./omp/index.js"
+      ]
+    },
+    "openclaw": {
+      "extensions": [
+        "./openclaw/plugin.js"
       ]
     },
     "pi": {

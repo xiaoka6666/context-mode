@@ -241,6 +241,7 @@ const OUT_PACKAGE_JSON = "package.json";
 const PI_EXTENSION = "./pi/index.js";
 const PI_SKILLS = "./pi/skills"; // D-HQ-SKILLS-1: pi's own rendered copy
 const OMP_EXTENSION = "./omp/index.js"; // ADR-0026 D-OMP-MANIFEST-1: OMP reads its own "omp" key first; skills come from root skills/
+const OPENCLAW_EXTENSION = "./openclaw/plugin.js"; // OpenClaw in-process plugin entry (package.json#openclaw.extensions, like pi/omp)
 const OPENCODE_MAIN = "./opencode/plugin.js"; // ADR-0023 (D-NI-OPENCODE-1): OpenCode imports the plugin by package name
 // D-OC2-SETUP-1: the OpenCode 2 loader resolves a package plugin through exports["./server"] (main alone finds no entry).
 const OPENCODE_EXPORTS = { ".": OPENCODE_MAIN, "./server": OPENCODE_MAIN };
@@ -256,16 +257,17 @@ export const OUT_FILES: readonly string[] = [
 // D-RN-REPO-1: npm provenance rejects a publish (E422) unless repository.url names the source repo. This is the
 // `npm pkg fix` form, so check-npm-tarball.mjs's "npm pkg fix is a no-op" gate still holds.
 const REPOSITORY = { type: "git", url: "git+https://github.com/mksglu/context-mode.git" };
-const OUT_PACKAGE_KEYS: readonly string[] = ["bin", "bugs", "description", "engines", "exports", "files", "homepage", "keywords", "license", "main", "name", "omp", "pi", "repository", "type", "version"];
+const OUT_PACKAGE_KEYS: readonly string[] = ["bin", "bugs", "description", "engines", "exports", "files", "homepage", "keywords", "license", "main", "name", "omp", "openclaw", "pi", "repository", "type", "version"];
 const PI_KEYS: readonly string[] = ["extensions", "skills"];
 const OMP_KEYS: readonly string[] = ["extensions"];
+const OPENCLAW_KEYS: readonly string[] = ["extensions"];
 
 export function npmPackageJson(version: string, name: string = NPM_MAIN): JsonObject {
   const meta = devMeta();
   return {
     name, version, type: "module", bin: { [SERVER_KEY]: CLI_BUNDLE }, engines: { node: NODE_ENGINE },
     files: [...OUT_FILES], main: OPENCODE_MAIN, exports: OPENCODE_EXPORTS, pi: { extensions: [PI_EXTENSION], skills: [PI_SKILLS] },
-    omp: { extensions: [OMP_EXTENSION] }, description: meta.description, keywords: [...meta.keywords], license: meta.license, homepage: meta.homepage, bugs: meta.bugs, repository: meta.repository,
+    omp: { extensions: [OMP_EXTENSION] }, openclaw: { extensions: [OPENCLAW_EXTENSION] }, description: meta.description, keywords: [...meta.keywords], license: meta.license, homepage: meta.homepage, bugs: meta.bugs, repository: meta.repository,
   };
 }
 
@@ -302,6 +304,11 @@ export function assertOutPackageJson(pkg: unknown, name: string = NPM_MAIN): voi
   const ompObj = omp as Record<string, unknown>;
   if (Object.keys(ompObj).sort().join(",") !== OMP_KEYS.join(",")) throw new Error("package.json: omp keys must be " + OMP_KEYS.join(","));
   if (JSON.stringify(ompObj.extensions) !== JSON.stringify([OMP_EXTENSION])) throw new Error("package.json: omp.extensions must be [" + OMP_EXTENSION + "]");
+  const openclaw = obj.openclaw;
+  if (openclaw === null || typeof openclaw !== "object" || Array.isArray(openclaw)) throw new Error("package.json: openclaw must be an object");
+  const ocObj = openclaw as Record<string, unknown>;
+  if (Object.keys(ocObj).sort().join(",") !== OPENCLAW_KEYS.join(",")) throw new Error("package.json: openclaw keys must be " + OPENCLAW_KEYS.join(","));
+  if (JSON.stringify(ocObj.extensions) !== JSON.stringify([OPENCLAW_EXTENSION])) throw new Error("package.json: openclaw.extensions must be [" + OPENCLAW_EXTENSION + "]");
 }
 
 // impl/13 §3.1 step 3: alphabetical keys inside every object, array order kept.

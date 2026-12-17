@@ -201,13 +201,29 @@ function parseFail(_row: CheckRow, file: string, cause?: unknown): string {
 
 // ---------- plan ----------
 
-interface FileEdit { file: string; before: string | undefined; after: string; changes: Change[]; plain?: boolean; format?: HostConfigFormat; }
+/** `changes`: the rows the result shows. `keys`: the key edits --remove undoes, when they are not those rows (a hook file
+ *  shows one row per v1 hook command and records the one `hooks` key edit, D-R144-GW-KEEP-1). */
+interface FileEdit { file: string; before: string | undefined; after: string; changes: Change[]; keys?: Change[]; plain?: boolean; format?: HostConfigFormat; }
 interface Plan { edits: FileEdit[]; cli: string[][]; refresh: string[][]; }
 
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** Rewrite (D4) or drop v1 hook commands in a hooks/settings JSON file; other entries stay as they are. */
+/** Chain one more key editor edit of the same file on an earlier edit in this plan. A key the plan already set keeps its
+ *  first `before`, so --remove undoes both edits at once. */
+function chainEdit(prior: FileEdit, text: string, changes: Change[]): void {
+  prior.after = text;
+  prior.changes.push(...changes);
+  for (const c of prior.keys ? changes : []) {
+    const k = prior.keys!.find((x) => x.path === c.path);
+    if (k) k.after = c.after;
+    else prior.keys!.push({ ...c });
+  }
+}
+
+/** Rewrite (D4) or drop v1 hook commands in a hooks/settings JSON file; other entries stay as they are.
+ *  D-R144-GW-KEEP-1: only the `hooks` value is written (key editor span edit), so every other key keeps its bytes and
+ *  --remove can undo `hooks` alone in a file someone changed after setup (the Gateway env keys in ~/.claude/settings.json). */
 function planHookFile(row: CheckRow, hf: HookFile): FileEdit | undefined {
   const before = readOr(hf.file);
   if (before === undefined) return undefined;
@@ -240,7 +256,11 @@ function planHookFile(row: CheckRow, hf: HookFile): FileEdit | undefined {
       if (list.length === 0) groups.splice(g, 1);
     }
   }
-  return changes.length ? { file: hf.file, before, after: JSON.stringify(doc, null, 2) + "\n", changes } : undefined;
+  if (!changes.length) return undefined;
+  let res;
+  try { res = editHostConfigText(row.id, hf.file, before, "json", [[["hooks"], doc.hooks]]); }
+  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, hf.file, e)); throw e; }
+  return { file: hf.file, before, after: res.text, changes, keys: res.edits.map((e) => ({ file: hf.file, ...e })), format: "json" };
 }
 
 // Z-WIN-4 (D-WIN-HOOKMERGE-1): an own hook command is found by a stable marker, not by the full command string. The
@@ -297,7 +317,7 @@ function planJsonKeys(row: CheckRow, edits: FileEdit[], file: string, format: Ho
   catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, file, e)); throw e; }
   if (!res.edits.length) return;
   const changes = res.edits.map((e) => ({ file, ...e }));
-  if (prior) { prior.after = res.text; prior.changes.push(...changes); }
+  if (prior) chainEdit(prior, res.text, changes);
   else edits.push({ file, before: text, after: res.text, changes, format });
 }
 
@@ -315,7 +335,7 @@ function planCodexTrust(row: CheckRow, edits: FileEdit[], hooksFile: string, fil
   catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, file, e)); throw e; }
   if (!res.edits.length) return;
   const changes = res.edits.map((e) => ({ file, ...e }));
-  if (prior) { prior.after = res.text; prior.changes.push(...changes); }
+  if (prior) chainEdit(prior, res.text, changes);
   else edits.push({ file, before: text, after: res.text, changes, format: "toml" });
 }
 
@@ -521,12 +541,12 @@ function statusOf(row: CheckRow, text: string): PluginStatus {
 
 /** D-OC2-DOCTOR-1: OpenCode 2 (npm @opencode/cli) has no --pure and talks to a background service unless --standalone
  *  is given; OpenCode 1.x keeps --pure (D-HF-OPENCODE-LIST-1). The host version picks the form. */
-function opencodeVersion(bin: string, env: SetupContext["env"]): { major: number } | { error: string } {
+function opencodeVersion(bin: string, env: SetupContext["env"]): { major: number } | { error: string; out: string } {
   const r = runBin(bin, ["--version"], env);
   const text = `${r.stdout}${r.stderr}`;
   const digits = text.split("").filter((c) => (c >= "0" && c <= "9") || c === ".").join("");
   // D-OC1-LIST-2 (#1362): no digits is no version. Number("") is 0, which used to pick the 1.x form for any host.
-  if (!digits.split(".")[0]) return { error: `${bin} --version printed no version: ${text.trim().split("\n")[0] ?? ""}` };
+  if (!digits.split(".")[0]) return { error: `${bin} --version printed no version: ${text.trim().split("\n")[0] ?? ""}`, out: text };
   return { major: Number(digits.split(".")[0]) };
 }
 function opencodeMajor(bin: string, env: SetupContext["env"]): number {
@@ -574,7 +594,7 @@ function opencodeListCheck(bin: string, major: number, env: SetupContext["env"])
  *  D-SETUP-COPILOT-SHIM-1 (#1360): VS Code's `copilot` launcher (copilot_shim) is on PATH with no Copilot CLI behind it;
  *  with no terminal it prints "GitHub Copilot CLI was not found. ..." and exits 127. All its variants share that prefix. */
 export const HOST_BROKEN_PREFIX = "host broken: run ";
-const HOST_BROKEN: Partial<Record<string, readonly { text: string; prefix: string; fix: string }[]>> = {
+const HOST_BROKEN: Partial<Record<string, readonly { text: string; prefix: string; fix: string; cause?: string; alt?: { word: string; fix: string } }[]>> = {
   copilot: [
     { text: "no platform package found", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @github/copilot" },
     { text: "GitHub Copilot CLI was not found", prefix: "copilot not installed: run ", fix: "npm install -g @github/copilot" },
@@ -597,10 +617,19 @@ const HOST_BROKEN: Partial<Record<string, readonly { text: string; prefix: strin
     { text: "Missing optional dependency @openai/codex", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @openai/codex@latest" },
     { text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @openai/codex@latest" },
     { text: "Error: spawn ", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @openai/codex@latest" },
+    // #1551 D-1551-CODEX-CONFIG-1: codex 0.178.0 reads its config.toml before any command but --version; a setting it
+    // refuses stops every command with "Error: failed to load bootstrap configuration", then "Caused by:" and the setting.
+    { text: "failed to load bootstrap configuration", prefix: "codex cannot load its config.toml: ", fix: "fix the setting codex names", cause: "Caused by:" },
   ],
   gemini: [
     { text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @google/gemini-cli@latest" },
     { text: "Cannot find package", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @google/gemini-cli@latest" },
+  ],
+  // #1557 D-1557-WIN-EXE-1: Windows' own text for an exe it cannot run (ERROR_EXE_MACHINE_TYPE_MISMATCH) names the exe path;
+  // the package dir in it picks the reinstall: opencode-ai is OpenCode 1.19, @opencode/cli is OpenCode 2.
+  opencode: [
+    { text: "is not compatible with the version of Windows", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g opencode-ai@latest",
+      alt: { word: "@opencode", fix: "npm install -g @opencode/cli@latest" } },
   ],
   // #1535 D-1535-QWEN-CATALOG-1: qwen 1.0 checks its model settings before a command runs (ModelNotAvailableError): "Main
   // model ... not found in its catalog. ... Run /auth to sign in again, or /model to choose another model.", exit 1.
@@ -621,7 +650,12 @@ function hostBroken(bin: string, out: string, env: SetupContext["env"]): string 
   const b = HOST_BROKEN[bin]?.find((e) => out.includes(e.text));
   if (!b) return undefined;
   const lines = out.trim().split("\n");
-  return `${b.prefix}${nativeFix(b.fix, hostBin(bin, env).file)} (${(lines.find((l) => l.includes(b.text)) ?? lines[0]).trim()})`;
+  // cause: the host's own reason is the first non-empty line after this marker line, not the line with the text
+  const at = b.cause === undefined ? -1 : lines.findIndex((l) => l.includes(b.cause as string));
+  const after = at === -1 ? undefined : lines.slice(at + 1).find((l) => l.trim() !== "");
+  const line = (after ?? lines.find((l) => l.includes(b.text)) ?? lines[0]).trim();
+  const fix = b.alt !== undefined && line.includes(b.alt.word) ? b.alt.fix : b.fix;
+  return `${b.prefix}${nativeFix(fix, hostBin(bin, env).file)} (${line})`;
 }
 
 /** #1537 D-1537-GEMINI-OLD-1: Gemini CLI 0.1.9 has no `extensions` command, 0.4.0 adds `extensions link`, 0.20.0 adds its
@@ -751,7 +785,10 @@ function listState(row: CheckRow, ctx: SetupContext): ListState {
   if (!l || !hostBin(l.bin, env).file) return { status: undefined };
   if (row.id === "opencode") {
     const v = opencodeVersion(l.bin, env);
-    return { check: "major" in v ? opencodeListCheck(l.bin, v.major, env) : { name: "list", ok: false, detail: v.error }, status: undefined };
+    if ("major" in v) return { check: opencodeListCheck(l.bin, v.major, env), status: undefined };
+    // #1557 D-1557-WIN-EXE-1: no version and the host's own cause line (an exe Windows cannot run): the host is broken.
+    const broken = hostBroken(l.bin, v.out, env);
+    return broken ? { check: { name: "list", ok: false, detail: broken }, status: undefined, broken } : { check: { name: "list", ok: false, detail: v.error }, status: undefined };
   }
   const r = runBin(l.bin, l.args, env);
   const what = `${l.bin} ${l.args.join(" ")}`;
@@ -1574,8 +1611,8 @@ class Run {
   }
   /** Back up `raw`, then write `text`. For a key editor edit (`format` set) the entry also keeps a digest of `text` and the
    *  keys it set: --remove then tells a file nobody changed since setup from one the host or the user edited (D-OC2-REMOVE-1). */
-  write(agent: AgentId, file: string, raw: string | undefined, text: string, edit: { format?: HostConfigFormat; changes: readonly Change[] }): void {
-    const keys = edit.format === undefined ? undefined : edit.changes.map((c): KeyEdit => ({ path: String(c.path), before: c.before, after: c.after }));
+  write(agent: AgentId, file: string, raw: string | undefined, text: string, edit: { format?: HostConfigFormat; changes: readonly Change[]; keys?: readonly Change[] }): void {
+    const keys = edit.format === undefined ? undefined : (edit.keys ?? edit.changes).map((c): KeyEdit => ({ path: String(c.path), before: c.before, after: c.after }));
     this.record({ agent, file, existed: raw !== undefined, ...(keys ? { wrote: digest(text), format: edit.format, keys } : {}) }, raw);
     atomicWrite(file, text);
   }
@@ -1833,7 +1870,8 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
   let plan: Plan;
   // #1475 D-1475-HOST-NO-START-1: codex has a config row, so setup reads its list only in verify, after the write (no extra
   // run); a dry run and doctor (one shared list run) read it first, so a host that cannot start is SKIPPED there too.
-  const readsList = needsBin || (dryRun && row.listCommand?.reader === "codex-mcp-get");
+  // #1557 D-1557-WIN-EXE-1: opencode too; its list starts with `opencode --version`, which names an exe Windows cannot run.
+  const readsList = needsBin || (dryRun && (row.listCommand?.reader === "codex-mcp-get" || row.id === "opencode"));
   let down: string | undefined;
   let gateFix: string | undefined; // #1546: the host's own fix when its setting is the one bad check
   const verifyList = (): ListState => { const s = listState(row, ctx); down = s.broken; return s; };

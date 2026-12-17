@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { createServer } from "node:http";
 import { unsupportedHostOf, unsupportedHostByName } from "../src/core/ops/unsupported-host.ts";
-import { environmentLine, issueTitle, runtimeInfo, summaryOf } from "../src/core/ops/doctor-issue.ts";
+import { buildIssueBody, environmentLine, issueTitle, runtimeInfo, summaryOf } from "../src/core/ops/doctor-issue.ts";
 import { checkDoubleFire, checkHostConfig, checkV1Leftovers, composeMatcher } from "../src/core/ops/doctor-config.ts";
 import { bundleDirOf, ownBundleDir } from "../src/core/ops/bundle-dir.ts";
 import { hostUpdateCommand } from "../src/core/project/config-dir.ts";
@@ -479,6 +479,39 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
     }
   }
 
+  // #1555 (Claude Code 2.1.347, win32-x64, 2.2.21): the plugin's hooks/claude-code.json held each entry in exec form,
+  // "command": "node" plus "args": ["<root>/hook.mjs", "--agent", "claude-code"]. Claude Code runs that form (hooks docs: with
+  // `args`, `command` is the executable and `args` the argument vector, no shell), the hooks fired and setup said PASS, but
+  // D3 read only a one-string command and said "wrong: hook entries".
+  test("[#1555] doctor-config/D3 claude-code owns an exec-form hook entry (command node + args); another script or agent is not own", async (t) => {
+    const { generateManifests } = await import("../build/manifests.ts");
+    const base = tmp(t);
+    const out = path.join(base, "out");
+    mkdirSync(out);
+    generateManifests(out);
+    const shipped = JSON.parse(readFileSync(path.join(out, "hooks", "claude-code.json"), "utf8"));
+    const cases = [
+      [(root) => ({ command: "node", args: [path.join(root, "hook.mjs"), "--agent", "claude-code"] }), "PASS"],
+      [() => ({ command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/hook.mjs", "--agent", "claude-code"] }), "PASS"],
+      [(root) => ({ command: "C:\\Program Files\\nodejs\\node.exe", args: [path.join(root, "hook.mjs"), "--agent", "claude-code"] }), "PASS"],
+      [(root) => ({ command: "node", args: [path.join(root, "other.mjs"), "--agent", "claude-code"] }), "FAIL"],
+      [(root) => ({ command: "node", args: [path.join(root, "hook.mjs"), "--agent", "codex"] }), "FAIL"],
+    ];
+    for (const [i, [form, want]] of cases.entries()) {
+      const home = path.join(base, "home" + i);
+      const plugins = path.join(home, ".claude", "plugins");
+      const root = path.join(plugins, "cache", "context-mode", "context-mode", "2.2.21");
+      const hooks = {};
+      for (const [event, groups] of Object.entries(shipped.hooks)) {
+        hooks[event] = groups.map((g) => ({ ...g, hooks: g.hooks.map((h) => ({ type: h.type, timeout: 15, ...form(root) })) }));
+      }
+      put(path.join(root, "hooks", "claude-code.json"), JSON.stringify({ hooks }, null, 2));
+      put(path.join(plugins, "installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "context-mode@context-mode": [{ scope: "user", installPath: root }] } }));
+      const d3 = checkHostConfig(getAdapter("claude-code"), { HOME: home, USERPROFILE: home }, home);
+      assert.equal(d3.status, want, `case ${i}: ${JSON.stringify(form(root))}: ${d3.detail}`);
+    }
+  });
+
   // D-OC2-D3-PLUGINS-1 (#1307, bhazard451, OpenCode 2.2.5 on Windows): "D3 PASS on an OpenCode 2.x plugin install".
   // The reporter's file: ~/.config/opencode/opencode.jsonc with "plugins": ["context-mode@2.0.1"].
   const OC2_CASES = [
@@ -707,10 +740,10 @@ describe("ADR-0010 doctor on every unsupported host: one clear line, no false FA
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     return dir;
   }
-  function rows(home, agent, { clientName, bundleDir, env = {} } = {}) {
+  function rows(home, agent, { clientName, bundleDir, env = {}, worktree = home } = {}) {
     const projectDir = path.join(home, ".context-mode", "projects", KEY);
     const ctx = {
-      project: { projectKey: KEY, projectDir, dbPath: path.join(projectDir, "context.db"), worktree: home, containmentRoot: home, agent, source: getAdapter(agent).projectSource },
+      project: { projectKey: KEY, projectDir, dbPath: path.join(projectDir, "context.db"), worktree, containmentRoot: worktree, agent, source: getAdapter(agent).projectSource },
       sessionId: "s1", turn: 1, signal: new AbortController().signal, protocolVersion: "2025-06-18",
       ...(clientName === undefined ? {} : { clientInfo: { name: clientName, version: "1.0.0" } }),
     };
@@ -755,6 +788,19 @@ describe("ADR-0010 doctor on every unsupported host: one clear line, no false FA
         const home = tmp(t);
         assertLine(await rows(home, "gemini", { bundleDir: path.join(home, ...seg, "context-mode", "server") }), host);
       });
+    }
+    // #1556 (Antigravity, win32-x64, 2.1.7): the plugin's MCP entry runs the global npm server.mjs (bundle outside the plugin
+    // dir) with --agent gemini, spawned in the plugin dir, so the project is ~/.gemini/config/plugins/context-mode. Neither the
+    // bundle nor a clientInfo name proved the host, and D3 said "wrong: MCP entry, hook entries" for Gemini CLI paths.
+    for (const seg of host.pluginPaths) {
+      for (const clientName of [undefined, "gemini-cli-mcp-client"]) {
+        test(`[#1556] ${host.id}: a project (spawn dir) in ${seg.join("/")} gets the line; bundle in the global npm dir, clientInfo ${clientName ?? "none"}`, async (t) => {
+          const home = tmp(t);
+          const worktree = path.join(home, ...seg, "context-mode");
+          mkdirSync(worktree, { recursive: true });
+          assertLine(await rows(home, "gemini", { clientName, worktree, bundleDir: path.join(home, "AppData", "Roaming", "npm", "node_modules", "context-mode") }), host);
+        });
+      }
     }
     test(`[D-UNSUPPORTED-HOSTS-1] ${host.id}: setup name lookup finds it by id, client name and binary`, () => {
       for (const n of [host.id, ...host.clientNames, ...host.binaries]) assert.equal(unsupportedHostByName(n)?.id, host.id, n);
@@ -2843,6 +2889,30 @@ describe("ADR-0010 ctx_upgrade tool", { concurrency: CONC }, () => {
     // #1482: the OpenCode 1.19 loader (hostMajor 1) gets the 1.19 update line; 2.x and no loader keep `opencode plugin update`.
     assert.equal(hostUpdateCommand("opencode", {}, "darwin", 1), "opencode plugin context-mode --global --force");
     assert.equal(hostUpdateCommand("opencode", {}, "darwin", 2), C.UPGRADE_HOST_COMMAND.opencode);
+  });
+
+  // #1549: OpenCode 1.19 has no `plugin add` (opencode-ai 1.19.6 prints its usage, 890 B, and exits 1). The ctx_doctor
+  // report's repro script and install route, and AGENT_ISSUE.md section 2, gave only that line; on the 1.19 loader
+  // (hostMajor 1) the report names the 1.19 install line, as D1 names the 1.19 update line (#1482).
+  test("[M5] doctor-issue: on the OpenCode 1.19 loader the report's repro script and install route name the 1.19 install line (#1549)", async (t) => {
+    const home = tmp(t);
+    const projectDir = path.join(home, ".context-mode", "projects", "0123456789abcdef");
+    const body = (hostMajor) => buildIssueBody({
+      ctx: {
+        project: { projectKey: "0123456789abcdef", projectDir, dbPath: path.join(projectDir, "context.db"), worktree: home, containmentRoot: home, agent: "opencode", source: getAdapter("opencode").projectSource },
+        sessionId: "s1", turn: 1, signal: new AbortController().signal, protocolVersion: "2025-06-18", hostMajor,
+      },
+      adapter: getAdapter("opencode"), env: { HOME: home, USERPROFILE: home, PATH: "" }, bundleDir: home,
+      rows: [{ id: "D3", label: "host config", status: "FAIL", detail: "no entry" }], envLine: "Environment: test", table: "| D3 | FAIL |",
+    });
+    const v1 = await body(1);
+    assert.ok(v1.includes("\nopencode plugin context-mode --global\n"), "the 1.19 repro script installs with the 1.19 line:\n" + v1);
+    assert.ok(v1.includes("Install route: opencode plugin context-mode --global\n"), v1);
+    assert.ok(!v1.includes("opencode plugin add"), "the 1.19 report names the 2.x install line:\n" + v1);
+    const v2 = await body(2);
+    assert.ok(v2.includes("\nopencode plugin add context-mode\n") && v2.includes("Install route: opencode plugin add context-mode\n"), v2);
+    const brief = readFileSync(path.join(import.meta.dirname, "..", ".github", "AGENT_ISSUE.md"), "utf8");
+    assert.ok(brief.includes("- OpenCode: `opencode plugin add context-mode` (OpenCode 1.19: `opencode plugin context-mode --global`)"), "AGENT_ISSUE.md section 2 names both OpenCode install lines");
   });
 
   test("[M5] upgrade/opencode-release-git-entry-becomes-npm-latest, siblings kept (#1309)", async (t) => {

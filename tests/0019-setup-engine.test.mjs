@@ -339,6 +339,47 @@ rl.on("line", (l) => {
     assert.equal(readFileSync(codexToml, "utf8"), `model = "o3"\napproval_policy = "never"\n`);
   });
 
+  // D-R144-GW-KEEP-1 (r144 safety lane): the Private AI Gateway CLI keeps credentials.json, setup-state.json, install-id
+  // and <file>.cm-setup-bak-<ts> in ~/.context-mode, and writes env.ANTHROPIC_BASE_URL, env.ANTHROPIC_CUSTOM_HEADERS,
+  // env.ENABLE_TOOL_SEARCH and idleCompaction into ~/.claude/settings.json. A setup that dropped a v1 hook from that file
+  // wrote the whole file and kept no key record, so --remove wrote the pre-setup backup back and lost the Gateway keys.
+  // ADR-0019: --remove undoes only setup's own change (the hooks key) and keeps every key and file someone added later.
+  test("[D-R144-GW-KEEP-1] setup --remove after the Gateway wrote its keys to ~/.claude/settings.json keeps them, and keeps the Gateway files in ~/.context-mode", { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
+    const s = sandbox(t);
+    const state = path.join(s.root, "claude.state");
+    fakeClaude(s.root, s.bin, `case "$1 $2" in
+  "plugin list") if [ -f "${state}" ]; then echo "context-mode@context-mode 2.0.0"; fi ;;
+  "plugin install") touch "${state}" ;;
+esac
+exit 0`);
+    const v1Hooks = { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "context-mode hook claude-code pretooluse" }] }] };
+    const settings = put(path.join(s.home, ".claude", "settings.json"), JSON.stringify({ model: "opus", hooks: v1Hooks }, null, 2) + "\n");
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["claude-code"], runId: "r1" });
+    assert.equal(res.exitCode, 0, JSON.stringify(res.agents, null, 2));
+    assert.equal(JSON.stringify(JSON.parse(readFileSync(settings, "utf8")).hooks).includes("context-mode hook"), false, "setup dropped the v1 hook");
+    // Then the Gateway CLI connects: its files in ~/.context-mode and its keys in ~/.claude/settings.json.
+    const gwEnv = { ANTHROPIC_BASE_URL: "https://gateway.example.test", ANTHROPIC_CUSTOM_HEADERS: "x-cm-device-key: FAKE_TEST_ONLY", ENABLE_TOOL_SEARCH: "true" };
+    const cm = path.join(s.home, ".context-mode");
+    const gwFiles = {
+      [path.join(cm, "credentials.json")]: JSON.stringify({ gateway: "https://gateway.example.test", deviceKey: "FAKE_TEST_ONLY" }) + "\n",
+      [path.join(cm, "setup-state.json")]: JSON.stringify({ version: 1, claude: { [settings]: { idleCompaction: { had: false } } } }) + "\n",
+      [path.join(cm, "install-id")]: "0f1e2d3c-test\n",
+      [path.join(cm, "credentials.json.cm-setup-bak-20261217T230000Z")]: "{}\n",
+      [`${settings}.cm-setup-bak-20261217T230000Z`]: readFileSync(settings, "utf8"),
+    };
+    for (const [f, text] of Object.entries(gwFiles)) put(f, text);
+    const set = JSON.parse(readFileSync(settings, "utf8"));
+    writeFileSync(settings, JSON.stringify({ ...set, env: gwEnv, idleCompaction: false }, null, 2) + "\n");
+    const rm = runRemove({ home: s.home, env: s.env });
+    assert.equal(rm.exitCode, 0, JSON.stringify(rm));
+    const after = JSON.parse(readFileSync(settings, "utf8"));
+    assert.deepEqual(after.env, gwEnv, "the Gateway env keys stay");
+    assert.equal(after.idleCompaction, false, "the Gateway idleCompaction key stays");
+    assert.equal(after.model, "opus", "a key from before setup stays");
+    assert.deepEqual(after.hooks, v1Hooks, "--remove undoes setup's own change to hooks");
+    for (const [f, text] of Object.entries(gwFiles)) assert.equal(readFileSync(f, "utf8"), text, `${f} is byte-equal`);
+  });
+
   test("setup: host files with a BOM and CRLF (PowerShell 5 UTF8) parse, are edited, and keep their layout; the backup holds the original bytes (CC-WIN-3)", async (t) => {
     const s = sandbox(t);
     const bom = "\uFEFF";
@@ -1735,6 +1776,67 @@ exit 0`);
       assert.ok(doc.agents[0].reason.startsWith("qwen needs a model from its catalog: run qwen, then /model"), doc.agents[0].reason);
     }
   });
+
+  // #1551 (codex, linux-x64, 2.2.21, fingerprint f8de2c65a44f): setup said "codex FAIL (rolled back) | list: codex mcp get
+  // context-mode --json does not find context-mode: Error: failed to load bootstrap configuration Caused by: model_providers
+  // contains reserved built-in provider IDs: `openai`. ... Rename your custom provider (for example, `openai-custom`).", and
+  // its fix line was setup again (a loop). Real @openai/codex 0.178.0 in a temp HOME with [model_providers.openai] in
+  // config.toml: --version exits 0; mcp get, mcp list and mcp add print the text below and exit 1. codex reads its own
+  // config.toml before any command and names the setting, so setup and doctor report SKIPPED with codex's own cause line
+  // (D-SETUP-HOST-BROKEN-1, as #1535) and write nothing.
+  test("[#1551] setup and doctor: a codex that cannot load its own config.toml is SKIPPED with codex's cause line, nothing written (D-SETUP-HOST-BROKEN-1)", SKIP_SH_1413, async (t) => {
+    const BOOT = ["Error: failed to load bootstrap configuration", "", "Caused by:",
+      "    model_providers contains reserved built-in provider IDs: `openai`. Built-in providers cannot be overridden. Rename your custom provider (for example, `openai-custom`).",
+      "    in `model_providers`"].join("\n");
+    const s = sandbox(t);
+    const f = path.join(s.root, "codex.boot");
+    writeFileSync(f, BOOT + "\n");
+    fakeBin(s.root, "codex", `case "$1" in
+  --version) echo "codex-cli 0.178.0" ;;
+  *) cat "${f}" >&2; exit 1 ;;
+esac
+exit 0`);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+    assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+    assert.ok(a.reason.startsWith("codex cannot load its config.toml: fix the setting codex names"), a.reason);
+    assert.ok(a.reason.includes("model_providers contains reserved built-in provider IDs: `openai`"), `the reason holds codex's own cause line: ${a.reason}`);
+    assert.equal(a.fix, undefined, `no setup fix line, setup again would loop: ${a.fix}`);
+    assert.equal(res.exitCode, 0);
+    assert.equal(existsSync(path.join(s.home, ".codex", "config.toml")), false, "nothing written for a host that stops on its own config");
+    const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"] });
+    assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+    assert.ok(doc.agents[0].reason.startsWith("codex cannot load its config.toml: fix the setting codex names"), doc.agents[0].reason);
+  });
+
+  // #1557 (opencode, win32-x64, 2.2.21, fingerprint 5d828cb4d20a): "opencode FAIL (rolled back) | list: opencode --version
+  // printed no version: This version of ~\\AppData\\Roaming\\npm\\node_modules\\opencode-ai\\bin\\opencode.exe is not compatible with
+  // the version of Windows you're running. ...". That is Windows' own text for an exe it cannot run (ERROR_EXE_MACHINE_TYPE_
+  // MISMATCH): the OpenCode binary itself does not start, so no opencode command works. SKIPPED with the reinstall of the
+  // package the path names (opencode-ai is 1.19, @opencode/cli is 2.x), the host's line, nothing written.
+  const WIN_NOT_COMPATIBLE = (exe) => `This version of ${exe} is not compatible with the version of Windows you're running. Check your computer's system information and then contact the software publisher.`;
+  for (const [pkg, fix] of [["opencode-ai", "npm install -g opencode-ai@latest"], ["@opencode\\cli", "npm install -g @opencode/cli@latest"]]) {
+    test(`[#1557] setup and doctor: an opencode whose ${pkg} exe Windows cannot run is SKIPPED with ${fix} and Windows' line, nothing written (D-SETUP-HOST-BROKEN-1)`, SKIP_SH_1413, async (t) => {
+      const s = sandbox(t);
+      const exe = `C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\${pkg}\\bin\\opencode.exe`;
+      const f = path.join(s.root, "opencode.win");
+      writeFileSync(f, WIN_NOT_COMPATIBLE(exe) + "\n");
+      fakeBin(s.root, "opencode", `cat "${f}"; exit 1`);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["opencode"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+      assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+      assert.ok(a.reason.startsWith(`host broken: run ${fix} (`), a.reason);
+      assert.ok(a.reason.includes("is not compatible with the version of Windows"), `the reason holds Windows' own line: ${a.reason}`);
+      assert.equal(a.fix, undefined, `no setup fix line, setup again would loop: ${a.fix}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(path.join(s.home, ".config", "opencode", "opencode.json")), false, "nothing written for a host that cannot start");
+      const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["opencode"] });
+      assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+      assert.ok(doc.agents[0].reason.startsWith(`host broken: run ${fix} (`), doc.agents[0].reason);
+    });
+  }
 
   // #1475 (Windows, node 24.20.0, @openai/codex 0.175.0, @google/gemini-cli 0.73.0): setup said "codex FAIL list: codex
   // mcp get context-mode --json does not find context-mode: file:///C:/.../codex.js:108 throw new Error( ^ (rolled back)"

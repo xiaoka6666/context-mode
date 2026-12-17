@@ -186,6 +186,14 @@ context-mode setup --remove --agents openclaw
 
 Hooks ✓ (the plugin's own event handlers) · MCP ✓ · Skills ✓
 
+> **Dev bridge, not self-contained (this checkout only).** When `build.mjs` runs with `--openclaw-ext <dir>` (or the
+> `OPENCLAW_EXT_DIR` env var set), it writes a thin `openclaw/plugin.js` into that deployment dir that re-exports this
+> build's `release-out/openclaw/plugin.js` by an absolute `file://` URL. That entry is a **development** convenience
+> only: it is **not self-contained**, depends on this checkout's `release-out`, and its absolute path is
+> machine-specific — so do **not** copy it as a distributable. CI and other machines install the full package
+> instead. Rollback on the dev machine: restore the full-package backup over the bridge (kept at
+> `C:\Users\Administrator\.openclaw\workspace\tmp\ext-context-mode-fullpkg-20261217c`).
+
 </details>
 <details id="install-opencode"><summary><b>OpenCode</b></summary>
 

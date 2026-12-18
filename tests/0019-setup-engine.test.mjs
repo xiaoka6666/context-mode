@@ -202,6 +202,24 @@ rl.on("line", (l) => {
     assert.equal(existsSync(path.join(s.home, ".context-mode", LOCK_FILE)), false);
   });
 
+  // D-OPENCLAW-MANIFEST-ENTRY-1: a deployment whose package.json#openclaw.extensions points at an existing entry
+  // (the dev bridge, or a full package) keeps that file: setup must not rewrite it to index.ts, and must not
+  // rewrite it just because it was written with a BOM/CRLF (hostText normalizes both sides of the compare).
+  test("openclaw: a declared manifest entry is kept, even with BOM/CRLF (D-OPENCLAW-MANIFEST-ENTRY-1)", async (t) => {
+    const s = sandbox(t);
+    const extDir = path.join(s.home, ".openclaw", "extensions", "context-mode");
+    const entry = path.join(extDir, "openclaw", "plugin.js");
+    mkdirSync(path.dirname(entry), { recursive: true });
+    const original = "\uFEFFexport { default } from \"file:///C:/x/release-out/openclaw/plugin.js\";\r\n";
+    writeFileSync(entry, original, "utf8");
+    writeFileSync(path.join(extDir, "package.json"), JSON.stringify({ name: "context-mode", openclaw: { extensions: ["./openclaw/plugin.js"] } }));
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["openclaw"], runId: "oc-entry" });
+    assert.equal(res.exitCode, 0, JSON.stringify(res, null, 2));
+    assert.equal(readFileSync(entry, "utf8"), original, "the declared entry is not rewritten");
+    assert.equal(existsSync(path.join(extDir, "index.ts")), false, "setup does not create an index.ts next to a declared entry");
+    assert.ok(existsSync(path.join(extDir, "openclaw.plugin.json")), "the manifest is still written");
+  });
+
   // #1318 (D-DATA-DIR-ENV-1): with CONTEXT_MODE_DATA_DIR set, setup keeps its backups and lock there, and --remove reads them back.
   test("[#1318] setup and --remove use CONTEXT_MODE_DATA_DIR for backups and the lock; ~/.context-mode is not created", async (t) => {
     const s = sandbox(t);

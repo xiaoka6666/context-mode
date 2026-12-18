@@ -9,6 +9,7 @@ import { AGENT_HOME_DIR, EXTENSIONS_DIR_NAME, OPENCLAW_PLUGIN_MANIFEST, PLUGIN_M
 import type { AgentId, AdapterRow, HostConfigFormat } from "../core/contracts/types.ts";
 import { claudeDirOf, claudeProfileEnv, copilotDirOf, geminiDirOf, kiroDirOf, opencodeCacheDirOf, opencodeDirOf, ownMcpFileOf } from "../core/project/config-dir.ts";
 import { opencodeConfigFile, ownMcpValue } from "../core/ops/host-config.ts";
+import { hostText } from "../core/ops/host-text.ts";
 import { ompImportFiles } from "../core/ops/omp-import.ts";
 import { HOOK_SHAPES, type JsonObject } from "./hook-shapes.ts";
 
@@ -341,18 +342,43 @@ function hookInstallFor(ctx: SetupContext, row: AdapterRow, command: string): Ho
       entry: ctx.pkgDir }; // D-OC2-ENTRY-1: the package dir loads on OpenCode 1.19.5 and 2.2.x (2.x rejects a file path: "configured plugin path must be a directory"); the host turns an absolute or drive-letter path into a file URL itself (D-WIN-OCENTRY-1)
   }
   if (row.id === "openclaw") {
-    // OpenClaw loads the plugin from ~/.openclaw/extensions/context-mode/: an index.ts that re-exports the
-    // installed package's openclaw/plugin.js, plus the manifest naming the ctx_* tools (contracts.tools).
+    // OpenClaw loads the plugin from ~/.openclaw/extensions/context-mode/: the entry its extension manifest
+    // declares, plus the manifest naming the ctx_* tools (contracts.tools).
     const dir = path.join(agentPath(ctx, "openclaw", [...AGENT_HOME_DIR.openclaw, EXTENSIONS_DIR_NAME, SERVER_KEY]));
+    const entry = openclawExtensionEntry(dir, ctx.pkgDir);
     return {
       kind: "plugin-dir", dir,
       files: [
-        { file: path.join(dir, "index.ts"), content: `export { default } from ${JSON.stringify(path.join(ctx.pkgDir, "openclaw", "plugin.js"))};\n` },
+        { file: entry.file, content: entry.content },
         { file: path.join(dir, OPENCLAW_PLUGIN_MANIFEST), content: openclawPluginManifest() },
       ],
     };
   }
   return { kind: "package", via: ch.path };
+}
+
+/** D-OPENCLAW-MANIFEST-ENTRY-1: the OpenClaw extension entry setup accepts. package.json#openclaw.extensions is
+ *  the standard OpenClaw extension form, so a deployment that declares an existing entry file keeps it — the dev
+ *  bridge (openclaw/plugin.js) and a full package both declare theirs this way, and doctor must not expect setup's
+ *  index.ts instead. A deployment with no declared entry gets setup's index.ts, which re-exports the installed
+ *  package's openclaw/plugin.js. The entry file is resolved here, never hard-coded to one name, so a legal
+ *  deployment is recognized without naming a specific bridge. */
+function openclawExtensionEntry(dir: string, pkgDir: string): { file: string; content: string } {
+  const pkgFile = path.join(dir, "package.json");
+  if (existsSync(pkgFile)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgFile, "utf8")) as unknown;
+      const oc = pkg !== null && typeof pkg === "object" ? (pkg as Record<string, unknown>).openclaw : undefined;
+      const exts = oc !== null && typeof oc === "object" ? (oc as Record<string, unknown>).extensions : undefined;
+      if (Array.isArray(exts) && typeof exts[0] === "string" && exts[0] !== "") {
+        const file = path.resolve(dir, exts[0]);
+        if (existsSync(file)) return { file, content: hostText(readFileSync(file, "utf8")) };
+      }
+    } catch {
+      // An unreadable manifest falls through to setup's index.ts entry below.
+    }
+  }
+  return { file: path.join(dir, "index.ts"), content: `export { default } from ${JSON.stringify(path.join(pkgDir, "openclaw", "plugin.js"))};\n` };
 }
 
 /** The OpenClaw plugin manifest setup writes next to the extension entry: id/name/kind plus contracts.tools,

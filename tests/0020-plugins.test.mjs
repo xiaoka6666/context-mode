@@ -751,14 +751,14 @@ describe("ADR-0020 plugins", () => {
       assert.ok(out.systemPrompt.startsWith("base\n\n") && out.systemPrompt.includes(INSTRUCTIONS));
     });
 
+    // D-1558-NO-CTX-TOOLS-1: each tool registers on its own, so one refusal no longer drops the tools after it.
     test("before_agent_start: a registerTool failure is retried on the next turn (#1098)", async () => {
-      const { pi, handlers, tools } = fakePi({ failRegister: { n: 2 } }); // #1435: load and turn 1 both fail
+      const { TOOLS } = await import("../src/core/tools/registry.ts");
+      const { pi, handlers, tools } = fakePi({ failRegister: { n: 2 } }); // the first two registrations at load fail
       piExtension(pi);
-      assert.equal(tools.size, 0, "the load registration failed");
+      assert.equal(tools.size, TOOLS.length - 2, "the load registration left the two refused tools out");
       await handlers.get("before_agent_start")({ systemPrompt: "" }, ctxFor("s3"));
-      assert.equal(tools.size, 0);
-      await handlers.get("before_agent_start")({ systemPrompt: "" }, ctxFor("s3"));
-      assert.ok(tools.size > 0, "the next before_agent_start registers again");
+      assert.equal(tools.size, TOOLS.length, "the next before_agent_start registers the refused tools again");
     });
 
     test("tool_call: an ordinary bash command and a read are allowed (undefined, no block)", async () => {
@@ -1107,6 +1107,59 @@ describe("ADR-0020 plugins", () => {
       }
       assert.ok(text.includes(FATAL), "the whole FATAL line comes back:\n" + text);
       assert.equal(text.split(FATAL).length - 1, 1, "one hit for one matching line:\n" + text);
+    });
+  });
+
+  describe("ADR-0016 Pi/OMP host that does not take the ctx_* tools (#1558)", () => {
+    // #1558 (Paseo-hosted Pi seat, 2.2.21): the host fixes the tool list, so pi.registerTool throws; the entry swallowed it and
+    // still replaced a 5116 B bash result with "Cut, ... Call ctx_search(...)", a tool the seat did not have: the output was
+    // gone. A large Read was blocked with "Call ctx_execute", the same dead end. A caller without ctx_* tools gets no replace
+    // and no redirect (D-1382-NO-ROUTE-1, D-SUB-NOCTX-1), and the failed registration is logged once.
+    let root;
+    let repo;
+    let oldHome;
+    before(() => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "cm-pi-notools-")));
+      repo = join(root, "repo");
+      mkdirSync(repo);
+      execFileSync("git", ["init", "-q", repo]);
+      writeFileSync(join(repo, "big.txt"), "line of the file\n".repeat(3000));
+      oldHome = process.env.HOME;
+      process.env.HOME = root; process.env.USERPROFILE = root;
+    });
+    after(() => {
+      process.env.HOME = oldHome;
+      try { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); } catch (err) { if (process.platform !== "win32") throw err; }
+    });
+
+    for (const [name, refuses] of [["every tool", () => true], ["only ctx_search", (t) => t.name === "ctx_search"]]) {
+      for (const host of ["pi", "omp"]) {
+        test(`${host}: a host that refuses ${name} gets the bash output whole and its large Read runs; the refusal is logged (#1558)`, async () => {
+          const handlers = new Map();
+          const taken = [];
+          piEntry.hostExtension({ on: (n, f) => handlers.set(n, f), registerTool: (t) => { if (refuses(t)) throw new Error("the host fixes the tool list"); taken.push(t.name); } }, host);
+          const ctx = { cwd: repo, sessionManager: { getSessionId: () => `notools-${host}-${taken.length}` } };
+          await handlers.get("before_agent_start")({ systemPrompt: "" }, ctx);
+          const text = "row ".repeat(4500);
+          const out = await handlers.get("tool_result")({ toolName: "bash", toolCallId: "r1", input: { command: "cat big.log" }, content: [{ type: "text", text }], isError: false }, ctx);
+          assert.equal(out, undefined, "the output reaches the agent whole: " + JSON.stringify(out)?.slice(0, 200));
+          const read = await handlers.get("tool_call")({ toolName: "read", toolCallId: "c1", input: { path: join(repo, "big.txt") } }, ctx);
+          assert.equal(read, undefined, "the large Read runs: " + JSON.stringify(read)?.slice(0, 200));
+          const log = readFileSync(join(root, ".context-mode", "hook-errors.log"), "utf8");
+          assert.ok(log.includes('"stage":"register-tools"'), log.slice(-400));
+        });
+      }
+    }
+
+    test("pi: a host that takes the tools keeps the replace and the large-Read redirect (#1558 control)", async () => {
+      const handlers = new Map();
+      piEntry.hostExtension({ on: (n, f) => handlers.set(n, f), registerTool: () => {} }, "pi");
+      const ctx = { cwd: repo, sessionManager: { getSessionId: () => "notools-control" } };
+      await handlers.get("before_agent_start")({ systemPrompt: "" }, ctx);
+      const out = await handlers.get("tool_result")({ toolName: "bash", toolCallId: "r1", input: { command: "cat big.log" }, content: [{ type: "text", text: "row ".repeat(4500) }], isError: false }, ctx);
+      assert.ok(out.content[0].text.includes("ctx_search("), JSON.stringify(out));
+      const read = await handlers.get("tool_call")({ toolName: "read", toolCallId: "c1", input: { path: join(repo, "big.txt") } }, ctx);
+      assert.equal(read?.block, true, JSON.stringify(read));
     });
   });
 

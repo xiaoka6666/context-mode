@@ -202,6 +202,9 @@ export const HOOK_COMBINED_P95_MS = 60; // GS6, A31: command hooks, wall
 export const HOOK_TIMEOUT_MS = 5000; // impl/10 A2: hookTimeoutMs for spawn-based agents
 export const EXIT_SIGTERM_MS = 2000; // GP9, #862
 export const EXIT_SIGKILL_MS = 5000; // GP9, #862
+// D-1561-EXIT-DRAIN-1 (#1561): after stdin EOF, the longest wait for the replies of requests read before it; under
+// EXIT_SIGTERM_MS, so GP9 (exit < 2 s) holds when a reply never comes.
+export const EXIT_DRAIN_MS = 1500;
 export const GP9_EXIT_MS = 2000; // impl/14 harness lifecycle budget; TECH-SPEC GP9 "exit < 2 s"
 export const COLD_START_MS = 1000; // GP4
 export const TOOLS_TTL_MS = 3600000; // ADR-0007 (A1)
@@ -358,6 +361,9 @@ export const DENY_RUN_HERE_LINE = "Run it here instead; the full output is index
 export const DENY_TOOL_LABEL = "Tool: ";
 export const DENY_INTENT_DEFAULT = "state what you need";
 export const DENY_EXEC_TOOL = "ctx_execute"; // curl/http/build alternative
+// D-1558-NO-CTX-TOOLS-1 (#1558): the tools a replace (ctx_search) and a redirect (ctx_execute) send the caller to. An
+// in-process host that did not take both gets neither: the output reaches it whole and the call runs.
+export const ROUTE_TOOLS = Object.freeze(["ctx_search", DENY_EXEC_TOOL] as const);
 // WebFetch alternative: index the URL, then search it. impl/08 B1: v2 names only (ctx_index absorbs the retired v1 fetch tool).
 export const DENY_WEBFETCH_TOOLS = Object.freeze(["ctx_index", "ctx_search"] as const);
 
@@ -991,6 +997,8 @@ export const UPGRADE_HOST_COMMAND: Readonly<Record<AgentId, string>> = Object.fr
   zcode: "npm i -g context-mode && context-mode setup --agents zcode",
   openclaw: "openclaw plugins update context-mode", // OpenClaw plugin update; the exact subcommand is host-specific and unverified
 });
+// D-RELEASE-COMMENT-CLI-1: the update of the context-mode CLI itself (setup, doctor and their issue reports run from it).
+export const CLI_UPDATE_COMMAND = "npm i -g context-mode";
 // D-1482-OC1-UPDATE-1 (#1482): OpenCode 1.19 (opencode-ai 1.19.6) updates a plugin with `plugin <module> --global --force`;
 // its `plugin update` installs the npm package `update`. The 1.19 loader calls `server`, so the entry knows the line.
 export const OPENCODE1_UPDATE_COMMAND = "opencode plugin context-mode --global --force";

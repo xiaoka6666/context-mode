@@ -4,7 +4,7 @@
 import { describe, test, before, after } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
-import { spawnSync, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, realpathSync, readdirSync, existsSync, chmodSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -691,7 +691,7 @@ describe("ADR-0007 call shape on every host", () => {
     const dbPath = join(base, readdirSync(base)[0], "context.db");
     const db = new DatabaseSync(dbPath);
     try {
-      db.exec("DROP INDEX " + STATE_IDX_1457 + "; PRAGMA user_version = 9; BEGIN");
+      db.exec("ALTER TABLE sources DROP COLUMN chunk_lo; ALTER TABLE sources DROP COLUMN chunk_hi; DROP INDEX " + STATE_IDX_1457 + "; PRAGMA user_version = 9; BEGIN");
       const ins = db.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, body, turn, created_at, accessed_at) VALUES (?, ?, 'claude-code', ?, ?, NULL, NULL, ?, ?, ?, 1, 1)");
       for (let i = 0; i < rows; i++) {
         const prompt = i % 4 === 0;
@@ -1179,6 +1179,35 @@ describe("ADR-0007 call shape on every host", () => {
     }
   });
 
+  // #1581: a frame over the SDK transport's 10 MB read cap closed the transport, which stopped reading the stdin copy
+  // (D-1561-EXIT-DRAIN-1); the pipe's backpressure then held process.stdin, so its 'end' never came and the exit guard
+  // never ran: no reply, no log, no exit. A transport that closes under the server now stops the server, and the cause
+  // goes to stderr.
+  test("[#1581] D-1581-TRANSPORT-LOST-1: a frame over the read cap ends the server with the cause on stderr, stdin still open", { timeout: 60000 }, async () => {
+    const work = join(root, "oversize-frame");
+    mkdirSync(work);
+    execFileSync("git", ["init", "-q", work]);
+    const child = spawn(process.execPath, [join(bundleDir, "server.mjs"), "--agent", "claude-code"], {
+      cwd: work, env: { ...process.env, HOME: root, USERPROFILE: root }, stdio: ["pipe", "pipe", "pipe"],
+    });
+    child.stdin.on("error", () => {}); // the server stops reading: the rest of the big write fails
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { err += d; });
+    const exited = new Promise((resolve) => child.once("exit", (code, signal) => resolve({ code, signal })));
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "oversize", version: "0" } } }) + "\n");
+    for (const end = Date.now() + 20000; !out.includes('"id":1') && Date.now() < end; ) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(out.includes('"id":1'), "initialize reply: " + out + err);
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ctx_index", arguments: { content: "x".repeat(11 * 1024 * 1024), source: "big" } } }) + "\n");
+    const t0 = Date.now();
+    const done = await Promise.race([exited, new Promise((r) => setTimeout(() => r(null), 15000))]);
+    if (done === null) child.kill("SIGKILL");
+    assert.notEqual(done, null, "the server is still running 15 s after the frame, with stdin open (stderr: " + err.slice(0, 300) + ")");
+    assert.ok(Date.now() - t0 < 1000 + C.EXIT_SIGTERM_MS * 2, "exit took " + (Date.now() - t0) + " ms");
+    assert.ok(err.includes("context-mode: MCP transport"), "stderr names the cause: " + err.slice(0, 300));
+  });
+
   // D-WIN-EXIT-1 open item, T-F5 (CI probe run 49312616594: 1 in 350 Windows closes over 2000 ms). The trace of all 4 slow
   // closes: the own-call journal row of a cancelled ctx_execute was in its COMMIT (one WAL fsync, synchronous FULL) when
   // stdin EOF came; that COMMIT took 1.6-4.6 s on the main thread, so 'end' and SIGTERM waited for it. The preload stands
@@ -1226,6 +1255,53 @@ describe("ADR-0007 call shape on every host", () => {
     } finally {
       db.close();
     }
+  });
+
+  // #1614 D-1614-JOURNAL-WAIT-1: the reply waited on its own journal row with no clock, so a writer thread stuck in its
+  // COMMIT (a stalled disk, a wedged worker) left the call unanswered and its computed reply lost. The preload stands in
+  // for that writer: the COMMIT of the ctx_index row sleeps 20 s. The reply goes out once the bound passes, unchanged,
+  // and the row still lands when the writer comes back.
+  test("[#1614] D-1614-JOURNAL-WAIT-1: a stuck journal writer bounds the reply wait; the reply is intact and the row lands later", { timeout: 90000 }, async (t) => {
+    const work = join(root, "journal-stall");
+    mkdirSync(work);
+    execFileSync("git", ["init", "-q", work]);
+    const STALL_MS = 20000;
+    const preload = join(root, "stuck-journal-commit.mjs");
+    writeFileSync(preload, [
+      "import { DatabaseSync, StatementSync } from 'node:sqlite';",
+      "let row = false;",
+      "const nap = new Int32Array(new SharedArrayBuffer(4));",
+      "const run = StatementSync.prototype.run;",
+      "StatementSync.prototype.run = function (...a) { if (this.sourceSQL.startsWith('INSERT INTO events') && a[4] === 'ctx_index') row = true; return run.apply(this, a); };",
+      "const exec = DatabaseSync.prototype.exec;",
+      `DatabaseSync.prototype.exec = function (sql) { if (row && sql === 'COMMIT') { row = false; Atomics.wait(nap, 0, 0, ${STALL_MS}); } return exec.call(this, sql); };`,
+    ].join("\n"));
+    const env = { HOME: root, USERPROFILE: root, NODE_OPTIONS: "--import=" + pathToFileURL(preload).href };
+    const projects = join(root, ".context-mode", "projects");
+    const had = existsSync(projects) ? readdirSync(projects) : [];
+    const client = spawnBundle(join(bundleDir, "server.mjs"), env, ["--agent", "opencode"], { cwd: work });
+    t.after(() => client.kill());
+    await client.request("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "journal-stall", version: "0" } });
+    const t0 = Date.now();
+    const r = await client.request("tools/call", { name: "ctx_index", arguments: { content: "JOURNAL_STALL_CANARY value=1614", source: "stall" } });
+    const ms = Date.now() - t0;
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.ok(r.content[0].text.startsWith("Indexed 1 source(s)"), r.content[0].text);
+    const BOUND_MS = 2 * C.DB_TIMEOUT_MS; // past twice SQLite's busy wait the writer is stuck, not busy
+    assert.ok(ms >= BOUND_MS - 500 && ms < STALL_MS - 2000, `the reply waits the bound, not the stuck COMMIT: ${ms} ms`);
+    assert.equal(C.JOURNAL_REPLY_WAIT_MS, BOUND_MS);
+    const key = readdirSync(projects).filter((d) => !had.includes(d));
+    assert.equal(key.length, 1, key.join(","));
+    const { DatabaseSync } = await import("node:sqlite");
+    let n = 0;
+    for (const end = Date.now() + STALL_MS + 15000; n === 0 && Date.now() < end; await new Promise((res) => setTimeout(res, 250))) {
+      const db = new DatabaseSync(join(projects, key[0], "context.db"), { readOnly: true });
+      try { n = db.prepare("SELECT count(*) AS n FROM events WHERE tool = 'ctx_index'").get().n; } finally { db.close(); }
+    }
+    assert.equal(n, 1, "the row lands when the writer comes back");
+    const again = await client.request("tools/call", { name: "ctx_search", arguments: { queries: ["JOURNAL_STALL_CANARY"] } });
+    assert.ok(again.content[0].text.includes("value=1614"), again.content[0].text);
+    await client.close();
   });
 
   // D-ORPHAN-WAL-1 (tester, published next.34): "With the main DB deliberately removed and WAL left, doctor just repeats

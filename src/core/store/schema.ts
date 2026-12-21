@@ -179,15 +179,28 @@ export const DDL_V11: string = `
 CREATE INDEX IF NOT EXISTS idx_events_worktree_seq ON events(worktree, seq, session_id, kind);
 `;
 
+// Version 12 (D-1572-CHUNK-SPAN-1, #1572): the rowid span of each source's chunks, so a read of one source takes its rows
+// by rowid (chunks.source_id is UNINDEXED: `WHERE source_id = ?` read every chunk of the store). Existing chunks get their
+// span from one pass over chunks, so the step grows with the table and runs after the reply in a call; every chunk stays.
+export const DDL_V12: string = `
+ALTER TABLE sources ADD COLUMN chunk_lo INTEGER;
+ALTER TABLE sources ADD COLUMN chunk_hi INTEGER;
+UPDATE sources SET chunk_lo = g.lo, chunk_hi = g.hi
+  FROM (SELECT source_id, MIN(rowid) AS lo, MAX(rowid) AS hi FROM chunks GROUP BY source_id) AS g
+  WHERE g.source_id = sources.id;
+`;
+
 // Ascending by version; step N brings the DB from N-1 to N. `indexesRows`: the step builds an index over the rows already
 // in events, so its cost grows with the table (D-1457-HOOK-DEFER-3: 28-32 s on a 113k-row store). An open inside a hook or
 // a ctx_* tool call (in OpenCode and Pi that is the host's own thread, D-1457-INPROC-DEFER-4) stops before such a step;
 // D-1457-AFTER-REPLY-1 runs it after the reply on a worker thread (store/deferred.ts); a plain open runs it in place.
-const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; indexesRows?: true }> = [
+// #1597 D-1597-REBUILD-DEFER-1: `rebuildsRows`: the step copies every chunk (3 rebuilds chunks, 4 fills the trigram
+// table), so it grows with the table too; an in-call or hook open stops before it as well. No read works below it.
+const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; indexesRows?: true; rebuildsRows?: true }> = [
   { version: 1, sql: DDL },
   { version: 2, sql: DDL_V2 },
-  { version: 3, sql: DDL_V3 },
-  { version: 4, sql: DDL_V4 },
+  { version: 3, sql: DDL_V3, rebuildsRows: true },
+  { version: 4, sql: DDL_V4, rebuildsRows: true },
   { version: 5, sql: DDL_V5 },
   { version: 6, sql: DDL_V6 },
   { version: 7, sql: DDL_V7 },
@@ -195,6 +208,7 @@ const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; indexesRows?: tr
   { version: 9, sql: DDL_V9 },
   { version: 10, sql: DDL_V10, indexesRows: true },
   { version: 11, sql: DDL_V11, indexesRows: true },
+  { version: 12, sql: DDL_V12, indexesRows: true },
 ];
 
 /** D-1457-AFTER-REPLY-1: the steps after `version`, for the build that runs after the reply (store/deferred.ts). */
@@ -209,7 +223,7 @@ function targetVersion(fromVersion: number, inCall: boolean): number {
   let to = fromVersion;
   for (const step of MIGRATIONS) {
     if (step.version <= fromVersion) continue;
-    if (step.indexesRows === true) break;
+    if (step.indexesRows === true || step.rebuildsRows === true) break;
     to = step.version;
   }
   return to;
@@ -220,20 +234,26 @@ export function readable(version: number): boolean {
   return version <= SCHEMA_VERSION && MIGRATIONS.every((step) => step.version <= version || step.indexesRows === true);
 }
 
-export function applyMigrations(db: DatabaseSync, fromVersion: number, opts?: { inCall?: boolean }): void {
+export function applyMigrations(db: DatabaseSync, fromVersion: number, opts?: { inCall?: boolean; privateFile?: true }): void {
   if (fromVersion === SCHEMA_VERSION) return;
   if (fromVersion > SCHEMA_VERSION) {
     throw new CtxError("SCHEMA_STALE", { found: fromVersion, want: SCHEMA_VERSION });
   }
-  const to = targetVersion(fromVersion, opts?.inCall === true);
-  if (to === fromVersion) return; // D-1457-HOOK-DEFER-3: no transaction, no write lock
+  const inCall = opts?.inCall === true;
+  if (targetVersion(fromVersion, inCall) === fromVersion) return; // D-1457-HOOK-DEFER-3: no transaction, no write lock
   db.exec(PRAGMAS);
   db.exec("BEGIN IMMEDIATE");
   try {
+    // #1587 D-1587-MIGRATE-REREAD-1: `fromVersion` was read before the write lock; another opener may have migrated the
+    // store since. The version is read again under the lock, and only the steps above it run (none when it is current).
+    // privateFile: the temp file of a new store (D-M2-CI-3), which no other opener sees and which runs no statement (#1501).
+    const at = opts?.privateFile === true ? fromVersion : Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
+    if (at > SCHEMA_VERSION) throw new CtxError("SCHEMA_STALE", { found: at, want: SCHEMA_VERSION });
+    const to = targetVersion(at, inCall);
     for (const step of MIGRATIONS) {
-      if (step.version > fromVersion && step.version <= to) db.exec(step.sql);
+      if (step.version > at && step.version <= to) db.exec(step.sql);
     }
-    db.exec(`PRAGMA user_version = ${to}`);
+    if (to !== at) db.exec(`PRAGMA user_version = ${to}`);
     db.exec("COMMIT");
   } catch (err) {
     // A failed BEGIN (busy past DB_TIMEOUT_MS) opens no transaction; a bare ROLLBACK would throw

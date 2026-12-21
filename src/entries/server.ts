@@ -11,7 +11,7 @@ import { getAdapter } from "../adapters/table.ts";
 import { AGENT_IDS, type AgentId } from "../core/contracts/agents.ts";
 import {
   HOST_PID_ENV, HOST_SESSION_ENV, HOST_SESSION_META, INTERNAL_ERROR_LINE, NODE_MIN, OWNER_STOP_EXT, OWNERS_DIR_NAME, PROJECTS_DIR_NAME, RUN_SESSION_PREFIX, SERVER_KEY, TOOLS_TTL_MS,
-  UPGRADE_STOP_DELAY_MS, DOCTOR_TOOL_NAME, JOURNAL_SKIPPED_LINE, ROOTS_TIMEOUT_MS, VSCODE_WORKSPACE_VAR, WORKSPACE_FOLDER_FLAG,
+  UPGRADE_STOP_DELAY_MS, DOCTOR_TOOL_NAME, JOURNAL_SKIPPED_LINE, JOURNAL_REPLY_WAIT_MS, ROOTS_TIMEOUT_MS, VSCODE_WORKSPACE_VAR, WORKSPACE_FOLDER_FLAG,
 } from "../core/contracts/constants.ts";
 import { CtxError } from "../core/contracts/errors.ts";
 import type { DbHandle, ProjectContext, ToolContext, ToolReply } from "../core/contracts/types.ts";
@@ -368,6 +368,21 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
     await writer.append(db.path, ownCallRow(project, ctx, name, reply));
   }
 
+  // #1614 D-1614-JOURNAL-WAIT-1: the reply waits for its row at most JOURNAL_REPLY_WAIT_MS. undefined: the row is
+  // written (a failure rejects, as before); else { write } still in flight, which the caller follows (boxed: an async
+  // function that returns a promise would wait for it).
+  async function boundedWrite(write: Promise<void>): Promise<{ write: Promise<void> } | undefined> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<true>((resolve) => { timer = setTimeout(resolve, JOURNAL_REPLY_WAIT_MS, true); });
+    const done = write.then(() => false as const);
+    done.catch(() => {}); // a failure after the bound is logged by the caller, never an unhandled rejection
+    try {
+      return (await Promise.race([done, late])) ? { write } : undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   // §5 steps 5-7: stateless dispatch; ToolContext is built fresh from each request.
   function dispatch(server: McpServer, tool: RegisteredTool<unknown>) {
     return async (input: unknown, req: ServerContext) => {
@@ -458,10 +473,16 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
         }
         if (resolved !== undefined) {
           try {
-            await journal(resolved, ctx, tool.name, reply);
+            const dbPath = resolved.dbPath;
             // D-1457-AFTER-REPLY-1, D-1524-RETENTION-SET-1: a pending state index and the first open's retention run
             // after this reply, on a worker thread.
-            buildAfterReply(resolved.dbPath, (err) => console.error("context-mode: after-reply store step: " + (err instanceof Error ? err.message : String(err))));
+            const after = (): void => buildAfterReply(dbPath, (err) => console.error("context-mode: after-reply store step: " + (err instanceof Error ? err.message : String(err))));
+            const inFlight = await boundedWrite(journal(resolved, ctx, tool.name, reply));
+            if (inFlight === undefined) after();
+            else {
+              console.error(`context-mode: the journal writer did not answer in ${JOURNAL_REPLY_WAIT_MS} ms; the ${tool.name} reply goes out, its row follows`);
+              inFlight.write.then(after, (err) => console.error(`context-mode: the ${tool.name} journal row failed after its reply: ` + (err instanceof Error ? err.message : String(err))));
+            }
           } catch (err) {
             // D-ORPHAN-WAL-1, ADR-0010 "doctor always answers": a doctor reply that cannot be journaled stays the
             // reply, with one line that says the row was skipped. Every other tool returns the failure.
@@ -510,7 +531,10 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
   // D-WIN-EXIT-1: no closeDb here. Its checkpoint and the last-connection close are sync fsyncs on the main thread, and a
   // slow disk took 0.38-4.9 s there, past GP9 "exit < 2 s". Every commit is FULL-synced into the WAL, so the SIGTERM
   // that follows loses nothing: the next open replays the WAL, and the next writer's close or auto-checkpoint merges it.
+  let down = false;
   function shutdown(): void {
+    if (down) return;
+    down = true;
     for (const db of held) {
       try {
         const configDir = resolveConfigDir(process.env);
@@ -533,7 +557,12 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
   const isTTY = process.stdin.isTTY === true;
   const drain = isTTY ? undefined : requestDrain();
   installExitGuard({ onShutdown: shutdown, isTTY, ...(drain === undefined ? {} : { drain }) });
-  handle = serveStdio(createServer, drain === undefined ? {} : { transport: drainedTransport(drain) });
+  // #1581 D-1581-TRANSPORT-LOST-1: a transport that closes under the server (a frame over the SDK's read cap, a stdout
+  // error) can send nothing more and stops reading stdin, so stdin 'end' would never come: the server stops itself, as
+  // on EOF, and the cause goes to stderr.
+  const onerror = (err: Error): void => console.error("context-mode: MCP transport: " + err.message);
+  const lost = (): void => { if (!down) stopSelf(); };
+  handle = serveStdio(createServer, drain === undefined ? { onerror } : { onerror, transport: drainedTransport(drain, lost) });
 
   // §5 step 11: the promise is the server's lifetime.
   await new Promise<void>((resolve) => process.once("exit", () => resolve()));
@@ -541,7 +570,7 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
 
 /** D-1561-EXIT-DRAIN-1: the stdio transport over a copy of stdin that does not end with it (shutdown closes the transport),
  *  telling the drain about every message read and written. */
-function drainedTransport(drain: RequestDrain): StdioServerTransport {
+function drainedTransport(drain: RequestDrain, lost: () => void): StdioServerTransport {
   const { PassThrough } = process.getBuiltinModule("node:stream") as typeof import("node:stream");
   const input = new PassThrough();
   process.stdin.pipe(input, { end: false });
@@ -552,6 +581,20 @@ function drainedTransport(drain: RequestDrain): StdioServerTransport {
     get: () => (onmessage === undefined ? undefined : read),
     set: (fn: StdioServerTransport["onmessage"]) => { onmessage = fn; },
   });
+  // #1581 D-1581-TRANSPORT-LOST-1: after the SDK's own close handler, the server stops.
+  let onclose: StdioServerTransport["onclose"];
+  Object.defineProperty(wire, "onclose", {
+    configurable: true,
+    get: () => closed,
+    set: (fn: StdioServerTransport["onclose"]) => { onclose = fn; },
+  });
+  const closed = (): void => {
+    try {
+      onclose?.();
+    } finally {
+      lost();
+    }
+  };
   const read: NonNullable<StdioServerTransport["onmessage"]> = (message) => {
     drain.read(message);
     onmessage?.(message);

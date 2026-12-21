@@ -15,7 +15,7 @@ import { ctxResume } from "../src/core/tools/resume.ts";
 import { chunkText } from "../src/core/index/chunk.ts";
 import { buildUnits } from "../src/core/index/units.ts";
 import { getAdapter, ADAPTERS, hasRecall, hasReplace } from "../src/adapters/table.ts";
-import { SEARCH_TWIN_LINE, PERSISTED_FILE_LINE, SEARCH_WRAPPER_FILE, COMPACT_POINTER_LINE, OUTPUT_CAP, REPLACE_TRIGGER_BYTES, REPLACE_RETURN_BYTES, REPLACE_CHUNK_BYTES, SYNC_INDEX_MAX_BYTES, PENDING_COMPACT_META_PREFIX, DECISION_OPTION_KEY, DECISION_SOURCE, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_OPEN_TAG, RECALL_RANK_MARGIN_MS, STATE_BUDGET, HOOK_TIMEOUT_MS, DB_TIMEOUT_MS, SPOOL_DONE_META_PREFIX, SPOOL_DRAIN_MS, SPOOL_PIECE_BYTES, D5_LAST_HOOK_ERROR, MCP_HINT_EVERY, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, REPLACE_HANDLE_LINE, REPLACE_READ_LINE, REQUIRE_SECURITY_ENV, TOOL_ORDER, prefixToolNames } from "../src/core/contracts/constants.ts";
+import { SEARCH_TWIN_LINE, PERSISTED_FILE_LINE, SEARCH_WRAPPER_FILE, COMPACT_POINTER_LINE, OUTPUT_CAP, REPLACE_TRIGGER_BYTES, REPLACE_RETURN_BYTES, REPLACE_CHUNK_BYTES, SYNC_INDEX_MAX_BYTES, PENDING_COMPACT_META_PREFIX, COMPACTED_META_PREFIX, DECISION_OPTION_KEY, DECISION_SOURCE, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_OPEN_TAG, RECALL_RANK_MARGIN_MS, RECALL_RANK_START_MS, STATE_BUDGET, HOOK_TIMEOUT_MS, DB_TIMEOUT_MS, SPOOL_CLAIM_STALE_MS, SPOOL_DONE_META_PREFIX, SPOOL_DRAIN_MS, SPOOL_PIECE_BYTES, D5_LAST_HOOK_ERROR, MCP_HINT_EVERY, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, REPLACE_HANDLE_LINE, REPLACE_READ_LINE, REQUIRE_SECURITY_ENV, TOOL_ORDER, prefixToolNames } from "../src/core/contracts/constants.ts";
 import { answerDecisions, askOptionLabels, listOptionLabels, optionEchoDecision } from "../src/core/hooks/decision.ts";
 import { decode } from "../src/adapters/claude-code.ts";
 import { openDb, closeDb, withWrite, metaGet } from "../src/core/store/db.ts";
@@ -601,7 +601,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const data = join(root, ".claude", "skills", "linked", "references", "log.jsonl");
     assert.equal(typeof parsed(await handleHook("claude-code", read(data, "toolu_link_data"), env)).updatedToolOutput, "object", "data through the same link still replaces");
     const direct = join(target, "references", "api.md");
-    assert.equal(typeof parsed(await handleHook("claude-code", read(direct, "toolu_link_direct"), env)).updatedToolOutput, "object", "the link target read by its own path is not an own file");
+    assert.equal(parsed(await handleHook("claude-code", read(direct, "toolu_link_direct"), env)), null, "the link target read by its own path is the same installed skill (D-1578-OWN-LINK-SOURCE-1)");
     // A ".." step through the link: path.resolve folds it to ~/.claude/skills/outside.md, the OS reads
     // dotfiles/skills/outside.md. That file is not an own file, so the Read still replaces (review r54 round 2).
     writeFileSync(join(root, "dotfiles", "skills", "outside.md"), content);
@@ -1687,6 +1687,22 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
     assert.equal(next.stdout, "");
   });
 
+  // #1583 (D-1583-COPILOT-PRECOMPACT-1): copilot-cli preCompact sets the pending flag; the next prompt gets the block once.
+  test("[#1583] copilot-cli preCompact then userPromptSubmitted delivers the state block once", async () => {
+    const s = sid();
+    const cp = (fields) => ({ sessionId: s, cwd: repo, timestamp: 1760000000000, ...fields });
+    const ctxOf = (out) => (out.stdout === "" ? null : JSON.parse(out.stdout).additionalContext);
+    await handleHook("copilot-cli", cp({ prompt: "rename the config loader" }), env);
+    await waitRows("SELECT seq FROM events WHERE session_id = ?", [s], 1);
+    await handleHook("copilot-cli", cp({ transcriptPath: join(repo, "t.jsonl"), trigger: "auto", customInstructions: "" }), env);
+    assert.equal(query("SELECT 1 FROM meta WHERE key = ?", "pending_compact:" + s).length, 1, "flag set");
+    const text = ctxOf(await handleHook("copilot-cli", cp({ prompt: "go on" }), env));
+    assert.ok(text !== null && isStateBlock(text), String(text));
+    assert.ok(text.includes("rename the config loader"), text);
+    assert.equal(query("SELECT 1 FROM meta WHERE key = ?", "pending_compact:" + s).length, 0, "flag taken");
+    assert.equal((await handleHook("copilot-cli", cp({ prompt: "and again" }), env)).stdout, "");
+  });
+
   test("[M4] GP6/no-resume-hint-mid-session: a prompt with no compact signal is allow", async () => {
     const s = sid();
     assert.deepEqual(await handleHook("claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "hi" }), env), { stdout: "", exitCode: 0 });
@@ -2575,6 +2591,22 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
     assert.equal(r.stdout, "");
   });
 
+  // #1589: a UTF-8 BOM before the JSON (PowerShell 5.1 pipes, some Windows hook runners) made JSON.parse throw, so the
+  // entry logged a stdin error and allowed: no deny, no journal row. D-1589-STDIN-BOM-1: one leading U+FEFF is not
+  // part of the payload; the call is decided as without it. Malformed JSON still allows (the test above).
+  test("[#1589] D-1589-STDIN-BOM-1: a payload with a UTF-8 BOM is decided as the same payload without one", () => {
+    const p = { session_id: "e-bom", cwd: repo, hook_event_name: "PreToolUse", tool_name: "WebFetch", tool_input: { url: "https://example.com/a" } };
+    const log = join(root, ".context-mode", "hook-errors.log");
+    const logged = () => (existsSync(log) ? readFileSync(log, "utf8") : "");
+    const plain = run(["--agent", "claude-code"], JSON.stringify(p));
+    const before = logged();
+    const bom = run(["--agent", "claude-code"], Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify(p))]));
+    assert.equal(bom.status, 0, bom.stderr);
+    assert.equal(JSON.parse(plain.stdout).hookSpecificOutput.permissionDecision, "deny");
+    assert.equal(bom.stdout, plain.stdout, "the same deny");
+    assert.equal(logged(), before, "no stdin error logged");
+  });
+
   // D-M7-RR-1: curl is no longer denied on claude-code (run, then replace); WebFetch deny is kept.
   test("claude-code WebFetch PreToolUse: native deny on stdout, exit 0", () => {
     const p = { session_id: "e1", cwd: repo, hook_event_name: "PreToolUse", tool_name: "WebFetch", tool_input: { url: "https://example.com/a" } };
@@ -2706,6 +2738,28 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
     assert.equal(timedRun(JSON.stringify({ ...warm, prompt: "after the lock" })).status, 0);
     const bodies = readRows("SELECT body FROM events WHERE session_id = ? AND kind = 'prompt' ORDER BY seq", "lk1").map((x) => x.body);
     assert.deepEqual(bodies, ["warm", "written under the lock", "after the lock"]);
+  });
+
+  // #1580: a row spooled under a held lock and still in the spool at a compaction missed the state block, and the seq it
+  // got when it was applied later put it past the recall boundary, so recall skipped it as "still in live context".
+  test("[#1580] D-1580-SPOOL-COMPACT-1: a prompt spooled under a held lock before a compaction reaches its state block and its recall boundary", async () => {
+    const sid = "lc1580";
+    const ups = (prompt) => JSON.stringify({ session_id: sid, cwd: repo, hook_event_name: "UserPromptSubmit", prompt });
+    assert.equal(timedRun(ups("warm the store for this session")).status, 0);
+    const release = await holdWriteLock(projectDb());
+    try {
+      assert.equal(timedRun(ups("the quokkafence migration runs on the staging shard")).status, 0);
+    } finally {
+      await release();
+    }
+    assert.equal(readRows("SELECT count(*) AS n FROM events WHERE session_id = ? AND body LIKE '%quokkafence%'", sid)[0].n, 0, "the row waits in the spool");
+    assert.equal(timedRun(JSON.stringify({ session_id: sid, cwd: repo, hook_event_name: "PreCompact", trigger: "auto" })).status, 0);
+    const start = timedRun(JSON.stringify({ session_id: sid, cwd: repo, hook_event_name: "SessionStart", source: "compact" }));
+    assert.equal(start.status, 0, start.stderr);
+    assert.ok(start.stdout.includes("the quokkafence migration runs on the staging shard"), "the state block holds the spooled prompt: " + start.stdout.slice(0, 400));
+    const [{ seq }] = readRows("SELECT seq FROM events WHERE session_id = ? AND body LIKE '%quokkafence%'", sid);
+    const [{ value }] = readRows("SELECT value FROM meta WHERE key = ?", COMPACTED_META_PREFIX + sid);
+    assert.ok(seq <= JSON.parse(value).seq, "the row is inside the recall boundary: seq " + seq + ", boundary " + value);
   });
 
   test("#1401: a 200 KB Bash PostToolUse under a held write lock still replaces fast, and the output is indexed after", async () => {
@@ -2888,7 +2942,7 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
     });
   }
 
-  test("#1536: the unit ranking deadline counts from the hook process start, so a late recall sends its rows without units", async () => {
+  test("#1536: the unit ranking deadline counts from the hook process start, so a late recall sends its rows without units; past RECALL_RANK_START_MS no ranking starts (#1623)", async () => {
     const s = "sp2";
     // A linked worktree of the same repo: the same store, so the line units of the tests above keep their weight in the
     // unit ranking, and recall rows of its own: the 16 MB journal rows of the spool test above stay out of this test's
@@ -2924,6 +2978,14 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
     const text = JSON.parse(late.stdout).hookSpecificOutput.additionalContext;
     assert.ok(text.includes("#" + err[0].seq + " toolerr Bash: "), text);
     assert.ok(!text.split("\n").some((l) => l.startsWith("@")), "a unit line after the ranking's time was over: " + text);
+    // #1623 (D-1623-RANK-START-1): the ranking's first step, bm25's document counts over the query terms, runs inside
+    // SQLite and the deadline clock cannot stop it (2.8 s past the deadline on a 6 GB store). A recall that reaches the
+    // ranking past RECALL_RANK_START_MS starts none, before its deadline too, so the hook still ends inside the limit.
+    const later = await lateRun(ups(ASK), RECALL_RANK_START_MS + 200, wt);
+    assert.equal(later.status, 0, later.stderr);
+    assert.ok(later.ms < HOOK_TIMEOUT_MS, `the late hook took ${later.ms} ms; the host kills it at ${HOOK_TIMEOUT_MS} ms`);
+    const laterText = later.stdout === "" ? "" : JSON.parse(later.stdout).hookSpecificOutput.additionalContext;
+    assert.ok(!laterText.split("\n").some((l) => l.startsWith("@")), "a unit ranking started past RECALL_RANK_START_MS: " + laterText);
     const now = timedRun(ups(ASK), wt);
     assert.equal(now.status, 0, now.stderr);
     assert.notEqual(now.stdout, "", "the unit lines, not an empty answer: " + now.stderr);
@@ -3107,6 +3169,91 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
     assert.equal(kills, 1, "a PostToolUse hook was killed while its output landed");
     landRest(s, "the kill");
     for (const o of outs) assertLanded("Bash:cat postkill-" + o.k + ".log#toolu_bp2_" + o.k, o, "postkillneedle" + o.k);
+    assert.deepEqual(readRows("SELECT key FROM meta WHERE key LIKE ?", SPOOL_DONE_META_PREFIX + "%"), [], "no progress row left");
+  });
+
+  // D-SPOOL-LIVE-CLAIM-1: a hook that stalls past SPOOL_CLAIM_STALE_MS (a stopped process, a machine that sleeps) still
+  // holds its claim. Another hook took the claim by its age alone and landed the output from the progress row, and the
+  // stalled hook then went on from its own count: chunks written twice, and its rename or unlink failed on a file the
+  // other hook had. A claim whose hook is alive stays with it; a claim that old past any stall goes back to the queue,
+  // and a run whose progress row moved under it writes nothing more and leaves the file to the other hook.
+  test("[D-SPOOL-LIVE-CLAIM-1] a stopped hook keeps its claim on a spooled output, and after a takeover it writes no piece twice", { skip: process.platform === "win32" ? "no SIGSTOP on Windows" : false, timeout: 600000 }, async () => {
+    const s = "sp5";
+    assert.equal(timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "stall the drain" })).status, 0);
+    const o = bigLog("stall log", "stallneedle");
+    const release = await holdWriteLock(projectDb());
+    try {
+      const r = timedRun(bigPost(s, "toolu_sp5", "cat stall.log", o.full));
+      assert.equal(r.status, 0, r.stderr);
+    } finally {
+      await release();
+    }
+    const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo };
+    const pending = join(dirname(projectDb()), "pending");
+    const claims = () => readdirSync(pending).filter((n) => n.endsWith(".claim"));
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    // A second process waits for the write lock on "lock" and gives it back on "free". It gets the lock when the hook
+    // commits a piece, so the hook is then between two pieces: making the next one or waiting for the lock.
+    const locker = spawn(process.execPath, ["-e", "const{DatabaseSync}=require('node:sqlite');const h=new DatabaseSync(process.argv[1],{timeout:60000});" +
+      "require('node:readline').createInterface({input:process.stdin}).on('line',(l)=>{if(l==='lock')h.exec('BEGIN IMMEDIATE');else h.exec('COMMIT');process.stdout.write(l+'\\n');});", projectDb()],
+      { stdio: ["pipe", "pipe", "inherit"] });
+    const said = (word) => new Promise((resolve) => {
+      let got = "";
+      const on = (d) => {
+        got += d;
+        if (got.includes(word + "\n")) { locker.stdout.off("data", on); resolve(); }
+      };
+      locker.stdout.on("data", on);
+      locker.stdin.write(word + "\n");
+    });
+    // A prompt hook drains the spooled output, a piece at a time. Once it holds the claim and the output's progress row
+    // is in, the second process waits for the lock and gets it at the hook's next commit; the hook is stopped then,
+    // between two pieces, its claim held.
+    let a;
+    try {
+      for (let k = 0; a === undefined && k < 8 && spoolState(pending).files > 0; k++) {
+        const child = spawn(process.execPath, [ENTRY, "--agent", "claude-code"], { cwd: repo, env, stdio: ["pipe", "ignore", "pipe"] });
+        const run = { child, stderr: "", ended: false };
+        child.stderr.on("data", (d) => { run.stderr += d; });
+        run.closed = new Promise((r) => child.on("close", () => { run.ended = true; r(); }));
+        child.stdin.end(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "drain the stall log " + k }));
+        const progress = () => readRows("SELECT count(*) AS n FROM meta WHERE key LIKE ?", SPOOL_DONE_META_PREFIX + "%")[0].n;
+        while (!run.ended && (claims().length === 0 || progress() === 0)) await sleep(1);
+        if (!run.ended) {
+          await said("lock");
+          child.kill("SIGSTOP");
+          await sleep(50);
+          await said("free");
+          if (claims().length === 1) a = run;
+          else child.kill("SIGCONT");
+        }
+        if (a === undefined) await run.closed;
+      }
+    } finally {
+      locker.stdin.end();
+    }
+    assert.ok(a !== undefined, "a prompt hook was stopped while the spooled output landed");
+    try {
+      // Past SPOOL_CLAIM_STALE_MS, the claim of a live hook stays with it: the next hook lands none of the output.
+      const old = new Date(Date.now() - SPOOL_CLAIM_STALE_MS - 5000);
+      for (const n of claims()) utimesSync(join(pending, n), old, old);
+      const was = spoolState(pending);
+      const held = claims();
+      const b = timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "while the drain is stopped" }));
+      assert.equal(b.status, 0, b.stderr);
+      assert.deepEqual({ claims: claims(), landed: spoolState(pending).landed }, { claims: held, landed: was.landed }, "a hook took the claim of a live hook");
+      // A claim that old past any stall goes back to the queue: the next hook goes on from the progress row.
+      for (const n of claims()) utimesSync(join(pending, n), new Date(0), new Date(0));
+      const c = timedRun(JSON.stringify({ session_id: s, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "after the claim was left" }));
+      assert.equal(c.status, 0, c.stderr);
+      assert.ok(spoolMoved(was, spoolState(pending)), "the left claim went back to the queue and a piece landed");
+    } finally {
+      a.child.kill("SIGCONT");
+      await a.closed;
+    }
+    assert.ok(!a.stderr.includes("write failed"), "the stopped hook failed on the file another hook took: " + a.stderr);
+    landRest(s, "the stall");
+    assertLanded("Bash:cat stall.log#toolu_sp5", o, "stallneedle");
     assert.deepEqual(readRows("SELECT key FROM meta WHERE key LIKE ?", SPOOL_DONE_META_PREFIX + "%"), [], "no progress row left");
   });
 

@@ -37,6 +37,7 @@
     "files": [
       ".claude-plugin",
       ".codex-plugin",
+      ".omp-plugin",
       ".zcode-plugin",
       "LICENSE",
       "README.md",

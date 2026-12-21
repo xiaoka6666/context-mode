@@ -28,6 +28,8 @@ import { join, sep } from "node:path";
 import { matchesAnyDenyPattern, readUserDeny, readUserRules } from "../src/core/policy/user-deny.ts";
 import { AGENT_IDS } from "../src/core/contracts/agents.ts";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
+import { ctxIndex } from "../src/core/tools/index.ts";
+import { ctxSearch } from "../src/core/tools/search.ts";
 
 describe("ADR-0008 lexer", { concurrency: CONC }, () => {
   // Unit tests for src/core/policy/lexer.ts (impl/08 §1, DECISIONS-r9 P1, P3, E1).
@@ -615,7 +617,7 @@ describe("ADR-0008 read-deny hook text", { concurrency: CONC }, () => {
 
   test("D-DU-DENY-1: golden Read deny text", () => {
     assert.equal(READ_DENY_MESSAGE("/repo/big.log", 307200),
-      'context-mode: 307200 B file, over the one-read limit. Call ctx_execute({language:"shell",code:"head \\"$CTX_FILE\\"",file:"/repo/big.log"})');
+      'context-mode: 307200 B file, over the one-read limit. Call ctx_execute({language:"shell",code:"cat \\"$CTX_FILE\\"",file:"/repo/big.log"})');
   });
 
   test("D-DU-DENY-1: the template is src/prompt/hooks/read-deny.md, one line, path once", () => {
@@ -682,8 +684,46 @@ describe("ADR-0008 read-deny hook text", { concurrency: CONC }, () => {
       const ctx = { project: { projectKey: "1".repeat(16), projectDir: join(root, "p"), dbPath: join(root, "p", "c.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" }, sessionId: "s", turn: 1, signal: new AbortController().signal };
       const r = await ctxExecute.handler(call, ctx);
       assert.equal(r.isError, false, "the shown call runs as is: " + r.text);
-      assert.ok(r.text.includes("line"), r.text);
+      assert.ok(r.text.includes(OUTPUT_CAP * 5 + " B"), r.text); // D-1576-DENY-WHOLE-1: it read the whole file
       assert.ok(Buffer.byteLength(r.text) < OUTPUT_CAP, String(Buffer.byteLength(r.text)));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1576: the Read deny call was `head "$CTX_FILE"`: copied as is it gave back the first 10 lines of a 31,098 B file,
+  // and nothing in the reply said so, so the rest of the file was lost to the agent without a sign. D-1576-DENY-WHOLE-1:
+  // the shown call reads the whole file in the sandbox. The reply stays small and names the bytes it read, and the
+  // ctx_search call it ends on gives the file back in order, page by page, byte for byte.
+  test("[#1576] D-1576-DENY-WHOLE-1: the Read deny call reaches the whole file: its reply names the size and pages it back in order", async () => {
+    const { ctxExecute } = await import("../src/core/tools/execute.ts");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1576-")));
+    try {
+      const big = join(root, "big.txt");
+      const text = Array.from({ length: 7000 }, (_, i) => "line " + (i + 1)).join("\n");
+      writeFileSync(big, text);
+      const d = decide({ event: "PreToolUse", agent: "claude-code", sessionId: "s", cwd: root, tool: { name: "Read", canonicalName: "Read", input: { file_path: big } } }, getAdapter("claude-code"), [], root);
+      assert.equal(d.kind, "deny");
+      const [call] = shownExecuteCalls(d.reason);
+      const ctx = { project: { projectKey: "1".repeat(16), projectDir: join(root, "p"), dbPath: join(root, "p", "c.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" }, sessionId: "s", turn: 1, signal: new AbortController().signal };
+      const r = await ctxExecute.handler(call, ctx);
+      assert.equal(r.isError, false, r.text);
+      assert.ok(Buffer.byteLength(r.text) < OUTPUT_CAP / 4, "the reply stays small: " + Buffer.byteLength(r.text) + " B");
+      assert.ok(r.text.includes(Buffer.byteLength(text) + " B"), "the reply names the bytes it read: " + r.text.slice(0, 200));
+      const literal = (s) => new Function("return " + s)();
+      const m = /ctx_search\((\{.*\})\)$/.exec(r.text);
+      assert.ok(m, "the reply ends on a ctx_search call: " + r.text.slice(-200));
+      let args = literal(m[1]);
+      let got = "";
+      for (let page = 0; args !== null; page++) {
+        assert.ok(page < 10, "the pages end");
+        const lines = (await ctxSearch.handler(args, ctx)).text.split("\n");
+        assert.ok(lines[0].includes("in order, bytes "), lines[0]);
+        const more = lines.at(-1).startsWith("More: ctx_search(") ? lines.pop() : null;
+        got += lines.slice(1).join("\n");
+        args = more === null ? null : literal(more.slice("More: ctx_search(".length, -1));
+      }
+      assert.equal(got, text, "the pages give the whole file back in order");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -897,7 +937,7 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
 
   // D-R54-OWN-FILE-LINK-1 (#1345, EarthChen): "~/.claude/skills/<skill> as a symlink to a dir outside ~/.claude": the Read
   // of a 24,051 B reference .md is denied, the same file in a real dir is allowed. A link the user made in their own config
-  // dir counts; data through the link and the link target by its own path keep the normal rules.
+  // dir counts; data through the link keeps the normal rules (the link target by its own path counts too since #1578).
   test("D-R54-OWN-FILE-LINK-1: a skill file over the cap under a symlinked skill dir is never denied (#1345)", () => {
     const { root, cfg, done } = ownLayout();
     const ext = realpathSync(mkdtempSync(join(tmpdir(), "cm-1345t-")));
@@ -914,7 +954,8 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
       assert.equal(decide(ev("Bash", { command: "cat " + ref }, root), CODEX_ROW(), [], root).kind, "allow", "cat linked ref");
       assert.equal(failureOutput("claude-code", { hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: ref }, cwd: root }, new Error("x")).stdout?.includes("deny") ?? false, false, "fallback linked ref");
       assert.equal(decide(ev("Read", { file_path: join(cfg, "skills", "linked", "references", "log.jsonl") }, root), CC, [], root).kind, "deny", "data through the link");
-      assert.equal(decide(ev("Read", { file_path: join(target, "references", "api.md") }, root), CC, [], root).kind, "deny", "the target by its own path");
+      // D-1578-OWN-LINK-SOURCE-1 (#1578): the target by its own path is the same installed skill.
+      assert.deepEqual(decide(ev("Read", { file_path: join(target, "references", "api.md") }, root), CC, [], root), { kind: "allow" }, "the target by its own path");
       // isOwnFile gets the path as the tool gave it, before path.resolve: resolve folds "linked/.." to "skills", but the OS
       // reads <link target>/../outside.md, which is outside every own dir (review r54 cc-skill-symlink round 2).
       writeFileSync(join(ext, "outside.md"), "# rule line\n".repeat(2000));
@@ -927,6 +968,47 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
     } finally {
       done();
       rmSync(ext, { recursive: true, force: true });
+    }
+  });
+
+  // #1578 (Codex, Skillshare): one copy of a skill, linked into each agent's skills dir. `cat .codex/skills/demo/SKILL.md`
+  // passed whole (D-R54-OWN-FILE-LINK-1), the same file by its source path was denied as an 18,000 B file over the cap.
+  // D-1578-OWN-LINK-SOURCE-1: a Markdown file inside the target of a link in the agent's skills dir (or of the skills dir
+  // itself) is that agent's own skill file by either path. Other Markdown next to the skill and data in it keep the rules.
+  test("[#1578] D-1578-OWN-LINK-SOURCE-1: a linked skill read by its source path passes whole; files next to it keep the rules", () => {
+    const { root, cfg, done } = ownLayout();
+    const ext = realpathSync(mkdtempSync(join(tmpdir(), "cm-1578s-")));
+    const codexHome = realpathSync(mkdtempSync(join(tmpdir(), "cm-1578c-")));
+    const oldCodex = process.env.CODEX_HOME;
+    try {
+      const big = "instruction\n".repeat(1500);
+      for (const f of [join(ext, "skills", "demo", "SKILL.md"), join(ext, "skills", "demo", "log.jsonl"), join(ext, "notes.md"), join(ext, "skills", "other", "SKILL.md"), join(ext, "shared", "tool", "SKILL.md")]) {
+        mkdirSync(join(f, ".."), { recursive: true });
+        writeFileSync(f, big);
+      }
+      symlinkSync(join(ext, "skills", "demo"), join(cfg, "skills", "demo"));
+      const source = join(ext, "skills", "demo", "SKILL.md");
+      assert.deepEqual(decide(ev("Read", { file_path: source }, root), CC, [], root), { kind: "allow" }, "the source path of a linked skill");
+      assert.equal(decide(ev("Bash", { command: "cat " + source }, root), CODEX_ROW(), [], root).kind, "allow", "cat the source path");
+      assert.equal(decide(ev("Bash", { command: "cat " + join(cfg, "skills", "demo", "SKILL.md") }, root), CODEX_ROW(), [], root).kind, "allow", "cat through the link (#1345)");
+      assert.equal(failureOutput("claude-code", { hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: source }, cwd: root }, new Error("x")).stdout?.includes("deny") ?? false, false, "fallback");
+      assert.equal(isOwnFile("claude-code", join(ext, "skills"), join("demo", "SKILL.md")), true, "a relative source path");
+      assert.equal(decide(ev("Read", { file_path: join(ext, "skills", "demo", "log.jsonl") }, root), CC, [], root).kind, "deny", "data in the linked skill");
+      assert.equal(decide(ev("Read", { file_path: join(ext, "notes.md") }, root), CC, [], root).kind, "deny", "Markdown next to the skill dir");
+      assert.equal(decide(ev("Read", { file_path: join(ext, "skills", "other", "SKILL.md") }, root), CC, [], root).kind, "deny", "a skill that is not linked");
+      assert.equal(isOwnFile("codex", root, source, { HOME: root, CODEX_HOME: codexHome }), false, "another agent's link does not count");
+      // Codex, the reporter's host: its skills dir is itself a link to the shared copy.
+      process.env.CODEX_HOME = codexHome;
+      symlinkSync(join(ext, "shared"), join(codexHome, "skills"));
+      const tool = join(ext, "shared", "tool", "SKILL.md");
+      const cx = { event: "PreToolUse", agent: "codex", sessionId: "s", cwd: root, tool: { name: "Bash", canonicalName: "Bash", input: { command: "cat " + tool } } };
+      assert.equal(decide(cx, CODEX_ROW(), [], root).kind, "allow", "codex: cat the source of a linked skills dir");
+      assert.equal(decide({ ...cx, tool: { ...cx.tool, input: { command: "cat " + join(ext, "notes.md") } } }, CODEX_ROW(), [], root).kind, "deny", "codex: an unrelated file");
+    } finally {
+      if (oldCodex === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = oldCodex;
+      done();
+      rmSync(ext, { recursive: true, force: true });
+      rmSync(codexHome, { recursive: true, force: true });
     }
   });
 
@@ -952,6 +1034,53 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
         }
       }
       assert.equal(decide(ev("Read", { file_path: files.outside }, root), CC, [], root).reason, READ_DENY_RANGE_MESSAGE(files.outside, 24000));
+    } finally { done(); }
+  });
+
+  // #1620 (OMP 19.8.6, 2.2.23, win32): the deny for a big file outside the project said "Read <path> in parts with offset
+  // and limit". OMP's read schema has `path` only (additionalProperties: false) and takes the range inline
+  // (D-1392-OMP-RANGE-1), so that call cannot be made. On OMP the deny shows one literal read call with the range in path,
+  // a call the hook allows; the hook-fail redirect and the startup instructions name no offset/limit either. Other hosts
+  // keep their text (golden test above).
+  test("[#1620] D-1620-OMP-RANGE-HINT-1: on OMP the range deny shows read({path:\"<file>:1-200\"}), and that call is allowed", async () => {
+    const { READ_DENY_PATH_RANGE_MESSAGE } = await import("../src/core/policy/read-deny.ts");
+    const { HOOK_FAIL_REDIRECT } = await import("../src/core/contracts/constants.ts");
+    const { INSTRUCTIONS } = await import("../src/prompt/_generated.ts");
+    const { rangedPathSuffix } = await import("../src/core/hooks/dispatch.ts");
+    const omp = getAdapter("omp");
+    const shownRead = (reason) => {
+      const at = reason.indexOf("read({");
+      assert.notEqual(at, -1, "one literal read call: " + reason);
+      return JSON.parse(reason.slice(at + "read(".length, reason.indexOf("})", at) + 1));
+    };
+    const { root, files, done } = ownLayout();
+    try {
+      const pay = (input) => ({ type: "tool_call", sessionId: "s", cwd: root, toolName: "read", input });
+      const d = decide(omp.decode(pay({ path: files.outside })), omp, [], root);
+      assert.equal(d.kind, "deny");
+      assert.equal(d.reason.includes("offset"), false, d.reason);
+      const call = shownRead(d.reason);
+      assert.deepEqual(Object.keys(call), ["path"], "OMP read takes path only: " + d.reason);
+      assert.equal(call.path, files.outside + ":1-200");
+      assert.equal(rangedPathSuffix(call.path), true, call.path);
+      assert.deepEqual(decide(omp.decode(pay(call)), omp, [], root), { kind: "allow" }, "the shown call is allowed");
+      assert.equal(d.reason, READ_DENY_PATH_RANGE_MESSAGE(files.outside, 24000));
+      // the claude-code text stays as it was
+      assert.equal(decide(ev("Read", { file_path: files.outside }, root), CC, [], root).reason, READ_DENY_RANGE_MESSAGE(files.outside, 24000));
+      // a Windows path with a backslash and a quote goes in JSON-escaped, so the shown call parses back to the path
+      const win = 'C:\\Users\\u\\"odd".txt';
+      assert.equal(shownRead(READ_DENY_PATH_RANGE_MESSAGE(win, 300000)).path, win + ":1-200");
+      // same size as the text it replaces, within 4 B (savings do not drop)
+      const fixed = (m) => Buffer.byteLength(m("/p", 1));
+      assert.ok(fixed(READ_DENY_PATH_RANGE_MESSAGE) <= fixed(READ_DENY_RANGE_MESSAGE) + 4, `${fixed(READ_DENY_PATH_RANGE_MESSAGE)} vs ${fixed(READ_DENY_RANGE_MESSAGE)}`);
+      // the hook-fail redirect on OMP names the path range, not offset and limit
+      const fail = failureOutput("omp", pay({ path: files.inside }), new Error("x")).stdout;
+      assert.ok(fail.includes(":1-200"), fail);
+      assert.equal(fail.includes("offset and limit"), false, fail);
+      assert.ok(failureOutput("claude-code", { hook_event_name: "PreToolUse", tool_name: "Read", cwd: root, tool_input: { file_path: files.inside } }, new Error("x")).stdout.includes(HOOK_FAIL_REDIRECT.read.slice(0, 40)));
+      // one startup text for every host (ADR-0007): it names a line range, not one host's parameters
+      assert.equal(INSTRUCTIONS.includes("offset and limit"), false, INSTRUCTIONS);
+      assert.ok(INSTRUCTIONS.includes("line range"), INSTRUCTIONS);
     } finally { done(); }
   });
 });
@@ -1647,6 +1776,144 @@ describe("ADR-0008 user deny rules from settings", () => {
     const got = [];
     for (const [name, tool, input, badLocal] of rows) got.push(await run("1470-" + name, tool, input, badLocal));
     assert.deepEqual(rows.map((r, i) => r[0] + " " + got[i]), rows.map((r) => r[0] + " " + r[4]));
+  });
+
+  // D-SEC-READ-RULES-1 (a private report on 2.2.22; Claude Code docs "How path patterns match"): a Read
+  // rule without an anchor (`path`, `./path`) is relative to the current directory and follows gitignore: a bare name
+  // such as `.env` matches at any depth, and `dir/**` in a deny or ask rule matches that dir at any depth. The hook read
+  // such a rule against the absolute path, so `Read(.env)` matched nothing. ctx_index(path=) had no user-rule check at all
+  // (v1 #442 parity). Real hook, Claude Code payload, rules in a temp HOME, each verdict below.
+  test("[D-SEC-READ-RULES-1] real hook: Read rules apply to ctx_index(path) and ctx_execute(file), relative rules as Claude Code reads them", async () => {
+    const MCP = "mcp__plugin_context-mode_context-mode__";
+    const run = async (name, rules, tool, tool_input) => {
+      const { h, p } = fresh("sec-" + name);
+      writeSettings(h, "settings.json", { permissions: rules });
+      const env = { HOME: h, USERPROFILE: h, PATH: process.env.PATH, CLAUDE_PROJECT_DIR: p };
+      const savedWrite = process.stderr.write;
+      process.stderr.write = () => true;
+      let out;
+      try {
+        out = await handleHook("claude-code", { hook_event_name: "PreToolUse", session_id: "s-sec", cwd: p, tool_name: MCP + tool, tool_input }, env);
+      } finally {
+        process.stderr.write = savedWrite;
+      }
+      return out.stdout === "" ? "allow" : JSON.parse(out.stdout).hookSpecificOutput?.permissionDecision;
+    };
+    const ENV = { deny: ["Read(.env)"] };
+    const rows = [
+      ["index-env", ENV, "ctx_index", { path: ".env" }, "deny"],
+      ["index-env-deep", ENV, "ctx_index", { path: "cfg/.env" }, "deny"],
+      ["index-env-star", { deny: ["Read(**/.env*)"] }, "ctx_index", { path: "cfg/.env.local" }, "deny"],
+      ["index-bare-glob", { deny: ["Read(*.pem)"] }, "ctx_index", { path: "keys/server.pem" }, "deny"],
+      ["index-dir-rule", { deny: ["Read(secrets/**)"] }, "ctx_index", { path: "lib/secrets/key.txt" }, "deny"],
+      ["index-anchored", { deny: ["Read(./cfg/*)"] }, "ctx_index", { path: "cfg/app.json" }, "deny"],
+      ["index-ask", { ask: ["Read(.env)"] }, "ctx_index", { path: ".env" }, "ask"],
+      ["exec-file-env", ENV, "ctx_execute", { language: "python", code: "x", file: ".env" }, "deny"],
+      ["exec-file-deep", ENV, "ctx_execute", { language: "python", code: "x", file: "sub/.env" }, "deny"],
+      // not the denied name, or a rule with a path that anchors it elsewhere
+      ["n-index-envtxt", ENV, "ctx_index", { path: "env.txt" }, "allow"],
+      ["n-index-xenv", ENV, "ctx_index", { path: "x.env" }, "allow"],
+      ["n-index-src", ENV, "ctx_index", { path: "src/a.ts" }, "allow"],
+      ["n-index-anchored-deep", { deny: ["Read(./cfg/*)"] }, "ctx_index", { path: "lib/cfg/app.json" }, "allow"],
+      ["n-index-content", ENV, "ctx_index", { content: "x", source: ".env" }, "allow"],
+    ];
+    const got = [];
+    for (const [name, rules, tool, input] of rows) got.push(await run(name, rules, tool, input));
+    assert.deepEqual(rows.map((r, i) => r[0] + " " + got[i]), rows.map((r) => r[0] + " " + r[4]));
+  });
+
+  // D-SEC-INDEX-WALK-1: a folder given to ctx_index is walked by the tool, after the hook; each file a Read deny or ask
+  // rule covers is skipped (never read, never stored), and a single file a deny rule covers is refused by the tool too,
+  // for a host that runs no hook.
+  test("[D-SEC-INDEX-WALK-1] ctx_index skips the files under the user's Read deny and ask rules; ctx_search never finds them", async () => {
+    const { h, p } = fresh("sec-walk");
+    writeSettings(h, "settings.json", { permissions: { deny: ["Read(.env)", "Read(secrets/**)"], ask: ["Read(*.pem)"] } });
+    const put = (rel, text) => { mkdirSync(join(p, rel, ".."), { recursive: true }); writeFileSync(join(p, rel), text); };
+    put(".env", "TOKEN=SECWALKENV1\n");
+    put("cfg/.env", "TOKEN=SECWALKENV2\n");
+    put("lib/secrets/key.txt", "SECWALKKEY3\n");
+    put("keys/server.pem", "SECWALKPEM4\n");
+    put("src/a.ts", "export const SECWALKOPEN5 = 1;\n");
+    const projectDir = join(p, ".cm", "projects", "e".repeat(16));
+    const ctx = {
+      project: { projectKey: "e".repeat(16), projectDir, dbPath: join(projectDir, "context.db"), worktree: p, containmentRoot: p, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" },
+      agent: "claude-code", sessionId: "s-walk", turn: 1, signal: new AbortController().signal, protocolVersion: "2025-06-18",
+    };
+    const r = await ctxIndex.handler({ path: "." }, ctx);
+    assert.notEqual(r.isError, true, r.text);
+    assert.ok(r.text.includes("4 files"), `the reply names the skipped files: ${r.text}`);
+    const text = async (q) => (await ctxSearch.handler({ queries: [q] }, ctx)).text;
+    for (const q of ["SECWALKENV1", "SECWALKENV2", "SECWALKKEY3", "SECWALKPEM4"]) assert.ok(!(await text(q)).includes(q), q + " was stored");
+    assert.ok((await text("SECWALKOPEN5")).includes("SECWALKOPEN5"), "a file no rule covers is indexed");
+    const one = await ctxIndex.handler({ path: ".env" }, ctx);
+    assert.equal(one.isError, true, one.text);
+    assert.ok(one.text.startsWith(USER_DENY_REASON_PREFIX + "Read(.env)"), one.text);
+  });
+
+  // D-SEC-ARGV-1 (same report): a Bash rule with a space (`Bash(sudo *)`, `Bash(rm -rf /*)`) missed a command written as a
+  // quoted argv list in non-shell code (`subprocess.run(["sudo", "id"])`), where a quote and a comma, not a space, part
+  // the words. The list is read as the words it holds, so the same rules match; `Bash(sudo:*)` already did.
+  test("[D-SEC-ARGV-1] a Bash rule with a space matches a command written as a quoted argv list in code", () => {
+    const CODEX = getAdapter("codex");
+    const ev = (language, code) => ({ event: "PreToolUse", agent: "codex", sessionId: "s", cwd: process.cwd(), tool: { name: "ctx_execute", canonicalName: "ctx_execute", input: { language, code } } });
+    const kind = (language, code, rules) => decide(ev(language, code), CODEX, rules).kind;
+    const SUDO = ["Bash(sudo *)"];
+    const RM = ["Bash(rm -rf /*)"];
+    const rows = [
+      ["py-run", "python", 'import subprocess\nsubprocess.run(["sudo", "id"])', SUDO, "deny"],
+      ["py-run-single", "python", "import subprocess\nsubprocess.run(['sudo','id'])", SUDO, "deny"],
+      ["py-rm", "python", 'import subprocess\nsubprocess.run(["rm", "-rf", "/"])', RM, "deny"],
+      ["py-execvp", "python", 'import os\nos.execvp("sudo", ["sudo", "-u", "root", "id"])', SUDO, "deny"],
+      ["js-spawn", "javascript", 'require("child_process").spawnSync("sudo", ["id"])', SUDO, "deny"],
+      ["js-execfile", "javascript", 'require("child_process").execFileSync("rm", ["-rf", "/"])', RM, "deny"],
+      ["py-multiline", "python", 'import subprocess\nsubprocess.run([\n    "sudo",\n    "id",\n])', SUDO, "deny"],
+      ["py-colon", "python", 'import subprocess\nsubprocess.run(["sudo", "id"])', ["Bash(sudo:*)"], "deny"],
+      ["n-sudoers", "python", 'import subprocess\nsubprocess.run(["sudoers", "x"])', SUDO, "allow"],
+      ["n-pseudo", "python", 'import subprocess\nsubprocess.run(["pseudo", "id"])', SUDO, "allow"],
+      ["n-rm-safe", "python", 'import subprocess\nsubprocess.run(["rm", "-rf", "build"])', RM, "allow"],
+      ["n-ls", "python", 'import subprocess\nsubprocess.run(["ls", "-la"])', SUDO, "allow"],
+    ];
+    assert.deepEqual(rows.map((r) => r[0] + " " + kind(r[1], r[2], r[3])), rows.map((r) => r[0] + " " + r[4]));
+  });
+
+  // D-SEC-WRAP-1: a deny rule naming a wrapper (`Bash(sudo *)`) missed `time sudo id`, `FOO=1 sudo id` or `timeout 5
+  // sudo id`, since only the innermost command (`id`) and the written text were matched; and `nohup`, `stdbuf`,
+  // `builtin`, `noglob` were not unwrapped, so `nohup rm -rf x` passed `Bash(rm *)`. Every wrapper level is now matched,
+  // and those four are unwrapped too (the wrappers the Claude Code permission docs strip).
+  test("[D-SEC-WRAP-1] a Bash rule matches the command at every wrapper level, nohup stdbuf builtin noglob unwrapped", () => {
+    const CC = getAdapter("claude-code");
+    const ev = (name, input) => ({ event: "PreToolUse", agent: "claude-code", sessionId: "s", cwd: process.cwd(), tool: { name, canonicalName: name, input } });
+    const kinds = (cmd, rules) => [
+      decide(ev("Bash", { command: cmd }), CC, rules).kind,
+      decide(ev("ctx_execute", { language: "shell", code: cmd }), CC, rules).kind,
+      decide(ev("ctx_batch", { commands: ["ls", cmd] }), CC, rules).kind,
+    ].join("/");
+    const SUDO = ["Bash(sudo *)"];
+    const RM = ["Bash(rm *)"];
+    const D = "deny/deny/deny";
+    const A = "allow/allow/allow";
+    const rows = [
+      ["sudo id", SUDO, D],
+      ["time sudo id", SUDO, D],
+      ["FOO=1 sudo id", SUDO, D],
+      ["timeout 5 sudo id", SUDO, D],
+      ["nohup sudo id", SUDO, D],
+      ["nice -n 5 sudo -u root id", SUDO, D],
+      ["time sudo id", ["Bash(sudo:*)"], D],
+      ["bash -c 'time sudo id'", SUDO, D],
+      ["nohup rm -rf /tmp/x", RM, D],
+      ["stdbuf -o0 rm -rf /tmp/x", RM, D],
+      ["stdbuf -o L rm -rf /tmp/x", RM, D],
+      ["builtin rm -rf /tmp/x", RM, D],
+      ["noglob rm -rf /tmp/x", RM, D],
+      ["time rm -rf /tmp/x", RM, D],
+      ["cat /etc/sudoers", SUDO, A],
+      ["time id", SUDO, A],
+      ["nohup ls -la", RM, A],
+      ["stdbuf -o0 echo rm", RM, A],
+      ["echo sudo id", SUDO, A],
+    ];
+    assert.deepEqual(rows.map((r) => r[0] + " " + kinds(r[0], r[1])), rows.map((r) => r[0] + " " + r[2]));
   });
 });
 

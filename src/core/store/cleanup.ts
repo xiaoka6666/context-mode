@@ -4,7 +4,7 @@
 // BEGIN IMMEDIATE (#880 race class). Never on a timer: the caller runs both once (D-M1-11).
 // D-1457-SWEEP-READ-5: the sweep reads another project's store as it is (only its own server runs schema steps), and
 // keeps a store whose files changed inside the window without opening it.
-import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -14,6 +14,7 @@ import {
   DB_WAL_SUFFIX,
   MS_PER_DAY,
   PROJECT_DEAD_IDLE_DAYS,
+  PROJECT_SWEEP_ASIDE_INFIX,
   PROJECTS_DIR_NAME,
   RETENTION_IDLE_DAYS,
   RETENTION_SIZE_CAP_BYTES,
@@ -50,9 +51,10 @@ INSERT INTO ${GONE} SELECT id FROM (
 // still open, not while any server of the project runs. Many agents in one repo share one store, and some owner pid was
 // nearly always live, so the old project-wide gate never let retention run (3.5 GB in a month). With a live owner, the
 // warm sessions go in a temp table: a session a live host's record names, and a session with a row since the oldest live
-// owner started (sources by idx_sources_accessed; events by a binary search over seq, the rowid, as created_at grows
+// owner started (sources by idx_sources_accessed; events by a binary search over seq, the rowid, as accessed_at grows
 // with it, then the rows from there on, NOT INDEXED so the planner takes the rowid range: 0.5 ms on 1M events, where
-// a created_at filter scans them all in 0.9 s). Steps 2 and 4 then take only the other sessions' sources; the size cap still
+// a time filter scans them all in 0.9 s). #1586 D-1586-WARM-APPLIED-1: accessed_at is when the row reached the store;
+// created_at of a spooled row is when the hook took it (older, at a later seq), so the search never reads created_at. Steps 2 and 4 then take only the other sessions' sources; the size cap still
 // counts every byte, so the cold sessions go first, oldest accessed first.
 const WARM = "temp.retention_warm";
 const NOT_WARM = " session_id NOT IN (SELECT session_id FROM " + WARM + ")";
@@ -60,12 +62,12 @@ const WARM_EVENTS = `WITH RECURSIVE bs(lo, hi) AS (
   SELECT (SELECT MIN(seq) FROM events), (SELECT MAX(seq) FROM events) + 1
   UNION ALL
   SELECT
-    CASE WHEN (SELECT created_at FROM events WHERE seq >= (lo + hi) / 2 ORDER BY seq LIMIT 1) >= ?1 THEN lo ELSE (lo + hi) / 2 + 1 END,
-    CASE WHEN (SELECT created_at FROM events WHERE seq >= (lo + hi) / 2 ORDER BY seq LIMIT 1) >= ?1 THEN (lo + hi) / 2 ELSE hi END
+    CASE WHEN (SELECT accessed_at FROM events WHERE seq >= (lo + hi) / 2 ORDER BY seq LIMIT 1) >= ?1 THEN lo ELSE (lo + hi) / 2 + 1 END,
+    CASE WHEN (SELECT accessed_at FROM events WHERE seq >= (lo + hi) / 2 ORDER BY seq LIMIT 1) >= ?1 THEN (lo + hi) / 2 ELSE hi END
   FROM bs WHERE lo < hi
 )
 INSERT OR IGNORE INTO ${WARM} SELECT session_id FROM events NOT INDEXED
-WHERE seq >= (SELECT lo FROM bs WHERE lo >= hi) AND created_at >= ?1`;
+WHERE seq >= (SELECT lo FROM bs WHERE lo >= hi) AND accessed_at >= ?1`;
 
 // D-1524-RETENTION-SET-1 (#1524, reported by @Lcstyle): impl/02 §8.1 as set passes. Steps 2 and 4 put the ids in a temp
 // table; step 3 deletes their chunks, trigram rows and line units with one pass per table, then the source rows.
@@ -173,10 +175,33 @@ function changedSince(dbPath: string, cutoff: number): boolean {
 // BEGIN IMMEDIATE; a live owner, any age, means keep (V22). The directory goes after closeDb
 // (step 4 order: Windows cannot delete an open file). D-1457-SWEEP-READ-5: a store in use by file time is kept
 // before any open; only a store idle by file time gets the full check.
+// D-SWEEP-REOPEN-1: a hook or a server may open the store after that check releases the lock. The directory is renamed
+// aside first (a later open makes a new store under the key), then checked again there; it goes back when the second
+// check finds a row written since, a live owner, or another open connection.
 function sweepOne(configDir: string, projectKey: string, cutoff: number): boolean {
   const dir = join(configDir, PROJECTS_DIR_NAME, projectKey);
   const dbPath = join(dir, DB_FILE_NAME);
   if (changedSince(dbPath, cutoff)) return false;
+  if (!deadStore(dbPath, configDir, projectKey, cutoff)) return false;
+  const aside = dir + PROJECT_SWEEP_ASIDE_INFIX + String(process.pid);
+  try {
+    renameSync(dir, aside);
+  } catch {
+    return false; // a file another process holds open (Windows), or the directory moved: kept
+  }
+  let dead = false;
+  try {
+    dead = deadStore(join(aside, DB_FILE_NAME), configDir, projectKey, cutoff);
+  } finally {
+    if (!dead && !existsSync(dir)) renameSync(aside, dir);
+  }
+  if (dead) rmSync(aside, { recursive: true, force: true });
+  return dead;
+}
+
+// No live owner and no access since cutoff, under the write lock; D-SWEEP-REOPEN-1: and no other connection open after
+// this one closed (the last connection to close removes the WAL file, so a WAL file left means another has the store).
+function deadStore(dbPath: string, configDir: string, projectKey: string, cutoff: number): boolean {
   const db = openForSweep(dbPath, projectKey);
   let dead: boolean;
   try {
@@ -184,8 +209,7 @@ function sweepOne(configDir: string, projectKey: string, cutoff: number): boolea
   } finally {
     closeDb(db);
   }
-  if (dead) rmSync(dir, { recursive: true, force: true });
-  return dead;
+  return dead && !existsSync(dbPath + DB_WAL_SUFFIX);
 }
 
 /** impl/02 §8.2: delete whole projects with no live owner and no access for PROJECT_DEAD_IDLE_DAYS. */

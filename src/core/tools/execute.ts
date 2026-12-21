@@ -8,9 +8,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, parse, resolve } from "node:path";
 import { z } from "zod/v4";
 import {
-  BACKGROUND_HOLD_NOTE, BACKGROUND_REPLY_PREFIX, CANCELLED_LINE, EXEC_LANGUAGES, EXEC_PREVIEW_BYTES, EXEC_TIMEOUT_MS, OUTPUT_CAP, SHELL_FAMILY, SOURCE_LABEL_MAX_CHARS,
+  BACKGROUND_HOLD_NOTE, BACKGROUND_REPLY_PREFIX, CANCELLED_LINE, COLLECT_MAX_BYTES, EXEC_LANGUAGES, EXEC_PREVIEW_BYTES, EXEC_TIMEOUT_MS, OUTPUT_CAP, SHELL_FAMILY, SOURCE_LABEL_MAX_CHARS,
 } from "../contracts/constants.ts";
-import { CtxError } from "../contracts/errors.ts";
+import { CtxError, formatError } from "../contracts/errors.ts";
 import type { ExecuteInput, JournalFacts, ToolContext, ToolReply } from "../contracts/types.ts";
 import { moreLine, selectChunks } from "../index/select.ts";
 import { canonicalKey } from "../journal/append.ts";
@@ -59,19 +59,25 @@ const SOFT_EXIT = 1;
 // Step 9 (D-M2-T10-2): the background launcher runs through runProcess like any other call. "start"
 // starts itself again detached in "run" mode, prints that pid and exits; "run" leads the new process
 // group, runs the code, then removes the temp dir. The pid names the whole background tree.
+// #1612 D-1612-BG-TIMEOUT-1: <ms> after the dir is the caller's own timeoutMs ("0": none given). At that bound "run" removes
+// the dir and ends the tree: SIGKILL to the group it leads (POSIX), taskkill /T on the child (Windows). With no timeoutMs
+// the tree runs until it ends: background is the way past EXEC_TIMEOUT_MS (the TIMEOUT fix line names it).
 export const LAUNCHER = [
-  'const { spawn } = require("node:child_process");',
+  'const { spawn, spawnSync } = require("node:child_process");',
   'const { rmSync } = require("node:fs");',
-  "const [mode, dir, ...argv] = process.argv.slice(1);",
+  "const [mode, dir, ms, ...argv] = process.argv.slice(1);",
   'if (mode === "start") {',
-  '  const b = spawn(process.execPath, [...process.execArgv.filter((a) => a !== "--"), "--", "run", dir, ...argv], { detached: true, stdio: "ignore", windowsHide: true });',
+  '  const b = spawn(process.execPath, [...process.execArgv.filter((a) => a !== "--"), "--", "run", dir, ms, ...argv], { detached: true, stdio: "ignore", windowsHide: true });',
   "  b.unref();",
   "  process.stdout.write(String(b.pid));",
   "} else {",
   '  const done = () => { if (dir !== "") rmSync(dir, { recursive: true, force: true }); };',
   '  const c = spawn(argv[0], argv.slice(1), { stdio: "ignore", windowsHide: true });',
-  '  c.on("close", done);',
-  '  c.on("error", done);',
+  '  const stop = () => { done(); if (process.platform === "win32") spawnSync("taskkill", ["/T", "/F", "/PID", String(c.pid)], { windowsHide: true }); else process.kill(-process.pid, "SIGKILL"); };',
+  '  const t = Number(ms) > 0 ? setTimeout(stop, Number(ms)) : undefined;',
+  '  const end = () => { clearTimeout(t); done(); };',
+  '  c.on("close", end);',
+  '  c.on("error", end);',
   "}",
 ].join("\n");
 
@@ -160,7 +166,9 @@ async function finish(input: ExecuteInput, ctx: ToolContext, r: RunResult, exitC
   let picked: { text: string; more: string | null };
   try {
     const { sourceId } = indexText(db, ctx.project, ctx.sessionId, label, combined, "text");
-    picked = selectChunks(db, sourceId, intent, budget);
+    // D-1575-INTENT-ANY-1 (#1575): an intent that no chunk holds whole ranks by any of its words, and its best match comes
+    // back whole: a full chunk (MAX_CHUNK_BYTES) is larger than what the preview leaves after the head and `more:` lines.
+    picked = selectChunks(db, sourceId, intent, budget, intent === "" ? {} : { anyWord: true, topBudget: fits ? budget : EXEC_PREVIEW_BYTES });
   } finally {
     closeDb(db);
   }
@@ -210,7 +218,8 @@ async function handler(raw: ExecuteInput, ctx: ToolContext): Promise<ToolReply> 
     // Step 9.
     if (input.background === true) {
       const node = nodeLaunch(env); // D-R44-OC-HOSTNODE-1: a Bun host's execPath is the host binary
-      const r = await runProcess([node.file, "-e", LAUNCHER, "--", "start", tmpDir ?? "", ...argv], { cwd, env: node.env, signal: ctx.signal, timeoutMs });
+      const bound = String(input.timeoutMs ?? 0); // D-1612-BG-TIMEOUT-1: only the caller's own timeoutMs bounds the tree
+      const r = await runProcess([node.file, "-e", LAUNCHER, "--", "start", tmpDir ?? "", bound, ...argv], { cwd, env: node.env, signal: ctx.signal, timeoutMs });
       const pid = r.stdout.toString("utf8");
       if (r.exitCode !== 0 || pid === "" || !Number.isSafeInteger(Number(pid))) return fail(spawnFailed(argv[0], cwd), journal);
       handedOff = true;
@@ -220,8 +229,10 @@ async function handler(raw: ExecuteInput, ctx: ToolContext): Promise<ToolReply> 
     const r = await runProcess(argv, { cwd, env, signal: ctx.signal, timeoutMs });
     if (r.killed === "timeout") return fail(new CtxError("TIMEOUT", { ms: timeoutMs }).toLine(), journal);
     if (r.killed === "cancel") return fail(CANCELLED_LINE, journal);
+    if (r.killed === "output") return fail(formatError("OUTPUT_TOO_LARGE", { bytes: COLLECT_MAX_BYTES }), journal); // #1611
     // D-M2-T10-4: no exit code = the process did not start (deleted cwd, runtime gone) or died by an
     // outside signal. One line, no fallback directory.
+    if (r.exitSignal !== undefined) return fail(formatError("KILLED_BY_SIGNAL", { sig: r.exitSignal }), journal); // #1605
     if (r.exitCode === null) return fail(spawnFailed(argv[0], cwd), journal);
     return await finish(input, ctx, r, r.exitCode, { ...journal, exit_code: r.exitCode });
   } catch (err) {

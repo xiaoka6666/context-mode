@@ -495,6 +495,67 @@ exit 0`);
     assert.equal(res.exitCode, 0, JSON.stringify(res, null, 2));
   });
 
+  // D-SETUP-LOCK-1: the lock was created, then written ("wx"), so a run that read it in between saw an empty file, took
+  // it as left over and removed it; a run that took a stale lock over removed whatever lock was there by then, also a
+  // new live one of a third run; and a run ended by removing the lock file whoever held it by then. Two setup runs then
+  // edited the same host files at once.
+  test("[D-SETUP-LOCK-1] setup: a lock file still being written (empty, just made) is held, not left over", async (t) => {
+    const s = sandbox(t);
+    const lock = put(path.join(s.home, ".context-mode", LOCK_FILE), "");
+    const codexToml = put(path.join(s.home, ".codex", "config.toml"), CODEX_V1);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r" });
+    assert.equal(res.exitCode, 1, JSON.stringify(res, null, 2));
+    assert.match(String(res.error), /setup lock held/);
+    assert.equal(readFileSync(codexToml, "utf8"), CODEX_V1, "no write");
+    assert.equal(readFileSync(lock, "utf8"), "", "the other run's lock is kept");
+  });
+
+  test("[D-SETUP-LOCK-1] setup: a run that takes a stale lock over keeps the live lock another run took first", async (t) => {
+    const s = sandbox(t);
+    const lock = put(path.join(s.home, ".context-mode", LOCK_FILE), JSON.stringify({ pid: process.pid, runId: "old", startedAt: Date.now() - 3_600_000 }));
+    const codexToml = put(path.join(s.home, ".codex", "config.toml"), CODEX_V1);
+    const live = JSON.stringify({ pid: process.pid, runId: "first", startedAt: Date.now() });
+    // A child process runs setup with node:fs patched: right after it reads the stale lock, another run takes the lock over.
+    const code = [
+      'import fs from "node:fs";',
+      'import { syncBuiltinESMExports } from "node:module";',
+      "const [setupUrl, argsJson] = process.argv.slice(1);",
+      "const a = JSON.parse(argsJson);",
+      "const read = fs.readFileSync;",
+      "let raced = false;",
+      "fs.readFileSync = function (p, ...rest) {",
+      "  const out = read.call(this, p, ...rest);",
+      "  if (!raced && String(p) === a.lock) { raced = true; fs.writeFileSync(a.lock, a.live); }",
+      "  return out;",
+      "};",
+      "syncBuiltinESMExports();",
+      "const { runSetup } = await import(setupUrl);",
+      "const res = await runSetup({ home: a.home, pkgDir: a.pkgDir, env: a.env, agents: ['codex'], runId: 'second' });",
+      "console.log(JSON.stringify({ exitCode: res.exitCode, error: res.error ?? null, raced }));",
+    ].join("\n");
+    const setupUrl = new URL("../src/setup/index.ts", import.meta.url).href;
+    const r = spawnSync(process.execPath, ["--input-type=module", "-e", code, setupUrl, JSON.stringify({ home: s.home, pkgDir: s.pkgDir, env: s.env, lock, live })], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    const out = JSON.parse(r.stdout.trim().split("\n").pop());
+    assert.equal(out.raced, true);
+    assert.equal(out.exitCode, 1, JSON.stringify(out));
+    assert.match(String(out.error), /setup lock held.*first/);
+    assert.equal(readFileSync(codexToml, "utf8"), CODEX_V1, "no write");
+    assert.equal(existsSync(lock) ? readFileSync(lock, "utf8") : null, live, "the live lock of the first run is kept");
+  });
+
+  test("[D-SETUP-LOCK-1] setup: a run ends by removing its own lock only", async (t) => {
+    const s = sandbox(t);
+    const lockFile = path.join(s.home, ".context-mode", LOCK_FILE);
+    put(path.join(s.home, ".codex", "config.toml"), CODEX_V1);
+    const other = JSON.stringify({ pid: process.pid, runId: "other", startedAt: Date.now() });
+    // While this run works, another run took the lock over (it found this run's lock left over).
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r",
+      onAgent: (id, phase) => { if (phase === "start") writeFileSync(lockFile, other); } });
+    assert.equal(res.exitCode, 0, JSON.stringify(res, null, 2));
+    assert.equal(existsSync(lockFile) ? readFileSync(lockFile, "utf8") : null, other, "the other run's lock is kept");
+  });
+
   test("setup: a failed verify rolls that agent back byte for byte", async (t) => {
     const s = sandbox(t);
     const pkgDir = fakePkg(path.join(s.root, "bad"), { tools: ["ctx_execute"] });
@@ -984,6 +1045,33 @@ exit 0`);
     assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
   });
 
+  // #1607 D-1607-JSONC-HOOKFILE-1: Gemini and Qwen read settings.json as JSONC (comments, trailing commas), as their gates
+  // here do. Setup read it with JSON.parse, so a commented file was "does not parse" and the v1 hook cleanup never ran.
+  // Setup now parses and edits these two files as JSONC: the v1 hook goes, the comment and the user's keys stay.
+  for (const agent of ["gemini", "qwen"]) {
+    test(`[#1607] D-1607-JSONC-HOOKFILE-1 setup: a ${agent} settings.json with a comment and a trailing comma loses its v1 hook and keeps the comment`, { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
+      const s = sandbox(t);
+      const state = path.join(s.root, `${agent}.state`);
+      fakeBin(s.root, agent, `case "$1 $2" in
+  "extensions list") if [ -f "${state}" ]; then echo "context-mode (2.0.0)"; fi ;;
+  "extensions link") cat >/dev/null; touch "${state}" ;;
+esac
+exit 0`);
+      const file = path.join(s.home, `.${agent}`, "settings.json");
+      mkdirSync(path.dirname(file), { recursive: true });
+      const text = `{\n  // my theme\n  "theme": "dark",\n  "hooks": {\n    "BeforeTool": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "context-mode hook ${agent} beforetool" }] }],\n  },\n}\n`;
+      writeFileSync(file, text);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: [agent], runId: "r" });
+      assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
+      const after = readFileSync(file, "utf8");
+      assert.ok(!after.includes("context-mode hook"), after);
+      assert.ok(after.includes("// my theme") && after.includes('"theme": "dark"'), after);
+      const rm = runRemove({ home: s.home, env: s.env });
+      assert.equal(rm.exitCode, 0, JSON.stringify(rm, null, 2));
+      assert.equal(readFileSync(file, "utf8"), text, "remove gives the file back byte for byte");
+    });
+  }
+
   // D-HF-OPENCODE-LIST-1: with our plugin entry in opencode.json, OpenCode 1.19.4 first installs @opencode-ai/plugin
   // (30-60 s, network) before `mcp list` prints, so the 10 s list check timed out and setup rolled back on a fresh
   // HOME. `mcp list --pure` (run without external plugins) lists the MCP servers without that install.
@@ -1038,6 +1126,24 @@ exit 0`);
     const list = res.agents[0].checks.find((c) => c.name === "list");
     assert.ok(list && !list.ok && list.detail.includes("opencode --version printed no version") && list.detail.includes("error: unknown option"), JSON.stringify(res.agents[0].checks));
     assert.ok(!readFileSync(log, "utf8").includes("--pure"), readFileSync(log, "utf8"));
+  });
+
+  // #1570 (Linux, OpenCode 1.x): "opencode FAIL list: opencode debug config --pure printed no config: {" (rolled back),
+  // every other check ok. OpenCode 1.19.6 (Bun) ends before a large write to a stdout pipe has drained: with a 400 KB
+  // resolved config (big agent prompts) the pipe got the start of the JSON only, status 0, in 6 of 12 runs; to a file
+  // 0 of 12. The fake host writes the start only when its stdout is not a file (a pipe or socket), as that host does.
+  test("[#1570] setup: on OpenCode 1.x a large resolved config is read whole; the list check passes", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "opencode.log");
+    const file = path.join(s.home, ".config", "opencode", "opencode.json");
+    fakeOpencode1(s, log, { config: `import { readFileSync, fstatSync, writeSync } from "node:fs";
+let d = {}; try { d = JSON.parse(readFileSync(${JSON.stringify(file)}, "utf8")); } catch {}
+const text = JSON.stringify({ ...d, agent: { big: { prompt: "x".repeat(400000) } }, plugin: d.plugin ?? [] }, null, 2) + "\\n";
+writeSync(1, fstatSync(1).isFile() ? text : text.slice(0, 65536));\n` });
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["opencode"], runId: "r" });
+    const list = res.agents[0].checks.find((c) => c.name === "list");
+    assert.ok(list && list.ok && !list.warn, JSON.stringify(res.agents[0].checks, null, 2));
+    assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
   });
 
   // #1413 (D-1413-CODEX-LIST-1, Codex on darwin-arm64): "list: codex mcp list does not list context-mode" (rolled back),
@@ -1795,6 +1901,41 @@ exit 0`);
     }
   });
 
+  // #1565 (qwen 1.0.0-preview.1, linux-x64, 2.2.22, fingerprint f1c9b06dcce2): setup said "qwen FAIL (rolled back) | qwen
+  // extensions link <pkg> exited 1: Model 'qmodel_latest' is disabled." and its fix line was setup again (a loop). The same
+  // model check as #1535, its other refusal: qwen's model selection throws when the selected model has enabled: false
+  // (QwenLM/qwen-code v1.0.0-preview.1 packages/core/src/provider/impl/modelProviderManager.ts selectBase, ModelNotFoundError
+  // 403). qwen's own state with qwen's own fix (/model), so SKIPPED with that fix and qwen's line, nothing written.
+  test("[#1565] setup and doctor: a qwen whose selected model is disabled is SKIPPED with qwen's own /model fix and its line, nothing written (D-SETUP-HOST-BROKEN-1)", SKIP_SH_1413, async (t) => {
+    const DISABLED = "Model 'qmodel_latest' is disabled.";
+    for (const list of ["crash", "empty"]) {
+      const s = sandbox(t);
+      const f = path.join(s.root, "qwen.disabled");
+      writeFileSync(f, DISABLED + "\n");
+      const stop = `cat "${f}" >&2; exit 1`;
+      for (const g of ["qwen-extension.json", path.join("hooks", "qwen.json")]) put(path.join(s.pkgDir, g), readFileSync(path.join(import.meta.dirname, "..", g), "utf8"));
+      fakeBin(s.root, "qwen", `case "$1 $2" in
+  "--version ") echo "1.0.0-preview.1" ;;
+  "extensions list") ${list === "crash" ? stop : 'echo "No extensions installed."'} ;;
+  *) ${stop} ;;
+esac
+exit 0`);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["qwen"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", `${list}: ${JSON.stringify(a, null, 2)}`);
+      assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+      assert.ok(a.reason.startsWith("qwen's model is disabled: run qwen, then /model"), a.reason);
+      assert.ok(a.reason.includes(DISABLED), `the reason holds qwen's own line: ${a.reason}`);
+      assert.equal(a.fix, undefined, `no setup fix line, setup again would loop: ${a.fix}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(path.join(s.home, ".qwen", "extensions", "context-mode")), false, "nothing written for a host that stops on its own settings");
+      if (list === "empty") continue;
+      const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["qwen"] });
+      assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+      assert.ok(doc.agents[0].reason.startsWith("qwen's model is disabled: run qwen, then /model"), doc.agents[0].reason);
+    }
+  });
+
   // #1551 (codex, linux-x64, 2.2.21, fingerprint f8de2c65a44f): setup said "codex FAIL (rolled back) | list: codex mcp get
   // context-mode --json does not find context-mode: Error: failed to load bootstrap configuration Caused by: model_providers
   // contains reserved built-in provider IDs: `openai`. ... Rename your custom provider (for example, `openai-custom`).", and
@@ -1853,6 +1994,38 @@ exit 0`);
       const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["opencode"] });
       assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
       assert.ok(doc.agents[0].reason.startsWith(`host broken: run ${fix} (`), doc.agents[0].reason);
+    });
+  }
+
+  // #1609 (opencode, win32-x64, 2.2.22, fingerprint 88df6902aa5c): "opencode FAIL (rolled back) | list: opencode --version
+  // printed no version: error: could not find bin metadata file". That is Bun's Windows bin shim (bun_shim_impl): a host
+  // that `bun add -g` installed runs through ~/.bun/bin/<name>.exe, which reads <name>.bunx next to it; with that file gone
+  // or torn no host command runs, so setup again cannot help. SKIPPED with Bun's own reinstall of the host, the shim's line,
+  // nothing written. Text as bun_shim_impl.rs prints it (FailReason ShimNotFound, CouldNotReadShim, InvalidShimBounds).
+  const BUN_SHIM = (reason) => [`error: ${reason}`, "", "Bun failed to remap this bin to its proper location within node_modules.",
+    "This is an indication of a corrupted node_modules directory.", "", "Please run 'bun install --force' in the project root and try",
+    "it again. If this message persists, please open an issue:", "https://github.com/oven-sh/bun/issues", ""].join("\r\n");
+  for (const [agent, bin, fix, reason, file] of [
+    ["opencode", "opencode", "bun add -g opencode-ai@latest", "could not find bin metadata file", path.join(".config", "opencode", "opencode.json")],
+    ["opencode", "opencode", "bun add -g opencode-ai@latest", "bin metadata is corrupt (bounds)", path.join(".config", "opencode", "opencode.json")],
+    ["codex", "codex", "bun add -g @openai/codex@latest", "could not read bin metadata", path.join(".codex", "config.toml")],
+  ]) {
+    test(`[#1609] D-1609-BUN-SHIM-1: setup and doctor: a ${bin} whose Bun bin shim says "${reason}" is SKIPPED with ${fix}, nothing written`, SKIP_SH_1413, async (t) => {
+      const s = sandbox(t);
+      const f = path.join(s.root, `${bin}.shim`);
+      writeFileSync(f, BUN_SHIM(reason));
+      fakeBin(s.root, bin, `cat "${f}" >&2; exit 1`);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: [agent], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+      assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+      assert.equal(a.reason, `host broken: run ${fix} (error: ${reason})`);
+      assert.equal(a.fix, undefined, `no setup fix line, setup again would loop: ${a.fix}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(path.join(s.home, file)), false, "nothing written for a host that cannot start");
+      const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: [agent] });
+      assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+      assert.equal(doc.agents[0].reason, `host broken: run ${fix} (error: ${reason})`);
     });
   }
 
@@ -1955,7 +2128,21 @@ exit 0`);
     chmodSync(path.join(d, name), 0o755);
     return { ...s.env, PATH: [d, s.env.PATH].join(path.delimiter) };
   };
+  // #1622 D-1622-HOST-BROKEN-CLAUDE-PI-1: claude and pi launch through npm like codex/qwen/gemini. @anthropic-ai/claude-code
+  // 2.x ships bin/claude.exe as a placeholder that its postinstall (install.cjs) replaces with the native binary; with the
+  // script skipped (npm 12 skips install scripts) the placeholder prints the text below to stderr and exits 126, its own
+  // fix line names --allow-scripts. pi 1.x runs node on dist/bundle/cli.js: a gone entry file is Node's CJS stop, a bundle
+  // that imports a package that is gone the ESM one. Claude text as the 2.1.351 tarball's placeholder holds it.
+  const CLAUDE_NO_NATIVE = (eol) => ["Error: claude native binary not installed.", "",
+    "Claude Code's install script didn't run, or the binary wasn't downloaded.", "npm 12 and later skip install scripts by default. If your organization",
+    "restricts install scripts, ask before you run these commands.", "", "For a global npm install, close Claude Code and reinstall the latest version:",
+    "  npm i -g @anthropic-ai/claude-code --allow-scripts=@anthropic-ai/claude-code", ""].join(eol);
+  const PI_JS = "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js";
   const HOST_NO_START = [
+    ["#1622", "pi", ["npm", "bin"], "\r\n", CJS_NO_ENTRY("\r\n", PI_JS, "v24.22.1"),
+      "npm install -g @earendil-works/pi-coding-agent@latest", `Cannot find module '${PI_JS}'`, [".pi"]],
+    ["#1622", "pi", ["home", ".bun", "bin"], "\n", ESM_NO_PACKAGE("\n", "/home/u/.bun/install/global/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"),
+      "bun add -g @earendil-works/pi-coding-agent@latest", "Cannot find package 'get-ripgrep'", [".pi"]],
     ["#1496", "codex", ["npm", "bin"], "\r\n", CJS_NO_ENTRY("\r\n", "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js", "v26.15.0"),
       "npm install -g @openai/codex@latest", "Cannot find module 'C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js'", [".codex", "config.toml"]],
     ["#1492", "qwen", ["npm", "bin"], "\r\n", CJS_NO_ENTRY("\r\n", "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@qwen-code\\qwen-code\\dist\\index.js", "v26.13.0"),
@@ -1968,7 +2155,7 @@ exit 0`);
       "npm install -g @openai/codex@latest", `Error: spawn ${CODEX_DARWIN_BIN} ENOENT`, [".codex", "config.toml"]],
   ];
   for (const [issue, id, dir, eol, text, fix, cause, written] of HOST_NO_START) {
-    test(`[${issue}] setup and doctor: a ${id} that Node stops before it runs (${dir.join("/")}) is SKIPPED with ${fix} and the host's own line, nothing written (D-SETUP-HOST-BROKEN-1)`, SKIP_SH_1413, async (t) => {
+    test(`[${issue}] setup and doctor: a ${id} that Node stops before it runs (${dir.join("/")}, ${cause.slice(0, 40)}) is SKIPPED with ${fix} and the host's own line, nothing written (D-SETUP-HOST-BROKEN-1)`, SKIP_SH_1413, async (t) => {
       const s = sandbox(t);
       const log = path.join(s.root, `${id}.log`);
       const env = crashAt(s, dir, id, log, text);
@@ -1984,6 +2171,29 @@ exit 0`);
       const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env, agents: [id] });
       assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
       assert.ok(doc.agents[0].reason.startsWith(`host broken: run ${fix}`), doc.agents[0].reason);
+    });
+  }
+
+  for (const [eol, variant] of [["\n", "LF"], ["\r\n", "CRLF"]]) {
+    test(`[#1622] D-1622-HOST-BROKEN-CLAUDE-PI-1: setup and doctor: a Claude Code whose bin/claude.exe is the npm placeholder (no native binary) is SKIPPED with its own reinstall line, nothing written (${variant})`, SKIP_SH_1413, async (t) => {
+      const s = sandbox(t);
+      const crash = path.join(s.root, "claude.crash");
+      writeFileSync(crash, CLAUDE_NO_NATIVE(eol));
+      const log = path.join(s.root, "claude.log");
+      fakeClaude(s.root, s.bin, `echo "$@" >> "${log}"\ncat "${crash}" >&2\nexit 126`);
+      const fix = "npm i -g @anthropic-ai/claude-code --allow-scripts=@anthropic-ai/claude-code";
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["claude-code"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+      assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+      assert.equal(a.reason, `host broken: run ${fix} (Error: claude native binary not installed.)`);
+      assert.equal(a.fix, undefined, `no setup fix line for a host that cannot start: ${a.fix}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(readFileSync(log, "utf8").includes("plugin install"), false, `no install for a host that cannot start: ${readFileSync(log, "utf8")}`);
+      assert.equal(existsSync(path.join(s.home, ".claude")), false, "nothing written for a host that cannot start");
+      const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["claude-code"] });
+      assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+      assert.equal(doc.agents[0].reason, `host broken: run ${fix} (Error: claude native binary not installed.)`);
     });
   }
 
@@ -2544,7 +2754,7 @@ exit 0`;
   // `gemini extensions install` left it. Doctor reads extension-enablement.json (Gemini's rule: enabled by default, the last
   // matching override wins, a leading ! disables, a trailing * covers subdirs) and runs the MCP, hook and skill checks from disk.
   const GEMINI_402 = `{"error":{"code":402,"message":"Billing required: no API key or auth configured","status":"PAYMENT_REQUIRED"}}`;
-  function geminiDiskExt(s, enablement) {
+  function geminiDiskExt(s, enablement, listCase = `echo '${GEMINI_402}' >&2`) {
     const log = path.join(s.root, "gemini.log");
     const ext = path.join(s.home, ".gemini", "extensions", "context-mode");
     const repo = path.join(import.meta.dirname, "..");
@@ -2555,7 +2765,7 @@ exit 0`;
     cpSync(path.join(repo, "skills"), path.join(ext, "skills"), { recursive: true });
     for (const f of ["server.mjs", "hook.mjs"]) cpSync(path.join(s.pkgDir, f), path.join(ext, "plugins", "claude-code", f));
     if (enablement !== undefined) writeFileSync(path.join(s.home, ".gemini", "extensions", "extension-enablement.json"), enablement);
-    fakeBin(s.root, "gemini", `echo "$@" >> "${log}"\ncase "$1 $2" in\n  "extensions list") echo '${GEMINI_402}' >&2 ;;\n  "extensions link") exit 7 ;;\nesac\nexit 0`);
+    fakeBin(s.root, "gemini", `echo "$@" >> "${log}"\ncase "$1 $2" in\n  "extensions list") ${listCase} ;;\n  "extensions link") exit 7 ;;\nesac\nexit 0`);
     return { ext, log };
   }
   const geminiDiskSkip = { skip: process.platform === "win32" && "fake agent binaries are sh scripts" };
@@ -2722,6 +2932,31 @@ exit 0`);
     assert.equal(after.status, "PASS", JSON.stringify(after, null, 2));
     const docList = after.checks.find((c) => c.name === "list");
     assert.ok(docList && docList.ok && docList.warn && docList.detail.includes(rec), JSON.stringify(after.checks, null, 2));
+  });
+
+  // #1566 (gemini, darwin-arm64, 2.2.22): "gemini FAIL | gemini extensions list did not answer in 10 s (timeout); run it
+  // in a terminal". The README install (`gemini extensions install <repo>`) leaves a copy in ~/.gemini/extensions/context-mode
+  // with a "git" install record. The r129 timeout branch kept that copy a FAIL; as D-1378-GEMINI-DISK-1, the copy on disk and
+  // extension-enablement.json are what gemini loads: setup and doctor check them, the list check is a WARN that names the
+  // timeout, and setup links no second copy.
+  test("[#1566] setup and doctor: a gemini extensions list killed at the budget over the copy `gemini extensions install` left checks that copy on disk; the list check is a WARN that names the timeout (D-1378-GEMINI-DISK-1)", geminiDiskSkip, async (t) => {
+    const s = sandbox(t);
+    const { ext, log } = geminiDiskExt(s, undefined, "sleep 12");
+    put(path.join(ext, ".gemini-extension-install.json"), JSON.stringify({ source: "https://github.com/mksglu/context-mode", type: "git" }));
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "PASS", JSON.stringify(a, null, 2));
+    assert.deepEqual(a.changes, []);
+    assert.ok(!readFileSync(log, "utf8").includes("extensions link"), `setup links no second copy: ${readFileSync(log, "utf8")}`);
+    assert.equal(existsSync(path.join(s.home, ".gemini", "settings.json")), false, "setup writes no second hook copy");
+    const ok = a.checks.filter((c) => c.ok).map((c) => c.name);
+    for (const n of ["mcp", "hook-registered", "hook-runs", "skills"]) assert.ok(ok.includes(n), `${n}: ${JSON.stringify(a.checks, null, 2)}`);
+    const list = a.checks.find((c) => c.name === "list");
+    assert.ok(list && list.ok && list.warn && list.detail.includes("gemini extensions list did not answer in 10 s") && list.detail.includes(ext), JSON.stringify(a.checks, null, 2));
+    writeFileSync(path.join(s.home, ".gemini", "extensions", "extension-enablement.json"), JSON.stringify({ "context-mode": { overrides: [`!${CWD_RULE}`] } }));
+    const off = (await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"] })).agents[0];
+    assert.equal(off.status, "FAIL", JSON.stringify(off, null, 2));
+    assert.ok(off.reason.includes("disabled") && off.reason.includes("gemini extensions enable context-mode"), off.reason);
   });
 
   // D-R44-ZCODE-NATIVE-1 (host audit zcode-1/2): `zcode plugins install` lists as JSON; setup writes nothing, doctor passes.

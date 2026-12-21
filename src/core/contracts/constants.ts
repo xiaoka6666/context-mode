@@ -1,5 +1,6 @@
 // impl/01 §3, impl/00 §3.2, TECH-SPEC §11, DECISIONS-r9. Every constant lives here; no other module writes these literals.
 import type { AgentId } from "./agents.js";
+import { constants as BUFFER_LIMITS } from "node:buffer";
 
 export const SERVER_KEY = "context-mode"; // TECH-SPEC §3.8 rule 3
 export const TOOL_ORDER = Object.freeze(["ctx_execute","ctx_batch","ctx_index","ctx_search","ctx_resume","ctx_stats","ctx_doctor","ctx_upgrade","ctx_purge"] as const); // PRD §8, Q3b
@@ -159,12 +160,20 @@ export const SOURCE_HANDLE_MAX_DIGITS = 10;
 
 // Time budgets (ms)
 export const EXEC_TIMEOUT_MS = 600000; // S-TIMEOUT, Q8: default and max
+// #1611 D-1611-COLLECT-BOUND-1: the most output (stdout + stderr) one runProcess call keeps. It is V8's longest string
+// (buffer.constants.MAX_STRING_LENGTH: 536870888 on 64-bit Node 24, less on 32-bit): past it no output can be decoded,
+// indexed or searched, so a call that held it all failed at toString anyway. An engine fact, not a tunable.
+export const COLLECT_MAX_BYTES: number = BUFFER_LIMITS.MAX_STRING_LENGTH;
 export const KILL_GRACE_MS = 1000; // GP4
 // D-1337-EXIT-SETTLE-1 (#1337): after the child exits, runProcess waits this long for the pipes to end; each data chunk restarts it.
 export const PIPE_EOF_GRACE_MS = 250;
 // D-1337-EXIT-SETTLE-1: the most time the pipe drain may take after exit, so a survivor that keeps writing cannot hold the call.
 export const PIPE_DRAIN_MAX_MS = 2000;
 export const DB_TIMEOUT_MS = 5000; // ADR-0002, PRD §4
+// #1614 D-1614-JOURNAL-WAIT-1: how long a tool reply waits for its own journal row. A healthy writer commits or fails
+// within DB_TIMEOUT_MS (SQLite's busy wait, plus its thread start on the first row); past twice that it is stuck, so the
+// reply goes out and the row lands when the writer comes back.
+export const JOURNAL_REPLY_WAIT_MS = 2 * DB_TIMEOUT_MS;
 // D-1401-SPOOL-1 (#1401): a hook process waits at most this long for the write lock, then puts the write in the
 // project spool. The host kills a hook at HOOK_TIMEOUT_MS, so a hook never waits DB_TIMEOUT_MS.
 export const HOOK_BUSY_MS = 250;
@@ -176,6 +185,9 @@ export const DEFERRED_STEP_TRIES = 3;
 export const HOOK_SPOOL_DIR = "pending"; // D-1401-SPOOL-1: <projectDir>/pending, one JSON file per waiting write
 // D-1401-SPOOL-1: a claimed spool file older than this has no live drainer (the host killed it); another hook takes it.
 export const SPOOL_CLAIM_STALE_MS = 30000;
+// D-SPOOL-LIVE-CLAIM-1: a claim whose hook is alive stays with it up to this age; older, the pid is reused or the process
+// is frozen, and another hook takes it (a hook run lasts seconds; its pieces land only on the progress row it wrote).
+export const SPOOL_CLAIM_ABANDONED_MS = 10 * 60 * 1000;
 // D-1401-SPOOL-1: the most time one hook spends writing spool files into the store; the rest waits for the next hook.
 // D-1536-HOOK-RUN-1: counted from the hook run's start, and one run always applies one piece.
 export const SPOOL_DRAIN_MS = 1000;
@@ -184,6 +196,10 @@ export const SPOOL_DRAIN_MS = 1000;
 export const SPOOL_PIECE_BYTES = INDEX_WRITE_CHUNK / 8;
 // D-1536-SPOOL-PIECES-1: meta key + spool file name: a large spooled output's source id and how much of it landed.
 export const SPOOL_DONE_META_PREFIX = "spool_done:";
+// D-1623-HOOK-NO-CKPT-1 (#1623): a hook process that is the store's last connection checkpoints the WAL when it closes at
+// exit, inside the host's hook limit. Over this many bytes of -wal file it exits without that close, and the next open (a
+// server, ADR-0002 Q6) replays the WAL; a checkpoint of this much took about 0.1 s on the loaded #1623 repro machine.
+export const HOOK_EXIT_WAL_MAX_BYTES = 64 * 1024 * 1024;
 export const DB_WAL_SUFFIX = "-wal"; // impl/02 §6.1 step 4, DEVIATIONS D-M1-T5-1: WAL sibling of context.db
 export const DB_SHM_SUFFIX = "-shm"; // impl/02 §6.1 step 4, DEVIATIONS D-M1-T5-1: shared-memory sibling of context.db
 export const DB_TMP_SUFFIX = ".tmp"; // DEVIATIONS D-M2-CI-3: private build name of a new context.db before linkSync publishes it
@@ -213,10 +229,17 @@ export const MS_PER_DAY = 86400000; // DEVIATIONS D-M1-3: day-to-ms factor for t
 
 // Store (impl/02 §0; DEVIATIONS D-M1-3: impl/00 names NODE_MIN and INDEX_WRITE_CHUNK cover the rest)
 export const PROJECT_KEY_HEX_LEN = 16; // impl/00 A5: first 16 hex chars of sha256(git common dir realpath)
-export const SCHEMA_VERSION = 11; // ADR-0002 decision 2: PRAGMA user_version; 2 = cost dedup index (D-M5-arch-2); 3 = chunks title + porter (D-SEARCH-3); 4 = trigram table + vocab (D-SEARCH-4); 5 = line_units (r3-ledger); 6 = path labels with forward slashes (D-PATH-LABEL-1); 7 = per-source line unit rowid span (D-1401-UNITS-SPAN-1); 8 = events.subagent (D-1437-STATS-ROW-1); 9 = events.call_id (D-1440-CC-SUBAGENT-1); 10 = state read index (D-1457-LEAN-READ-2); 11 = recall read index (D-1505-RECALL-READ-1)
+// D-1572-CHUNK-SPAN-1 (#1572): a read of one source takes its chunks by rowid, one FTS5 lookup per rowid of its span, while
+// the span is at most this share of the store's chunks; a source that holds more of the store is read by one scan. A
+// lookup costs 2.0-3.6 times a scanned row (40 B to 4 KB bodies, node:sqlite 3.53), so the rowid read never costs more.
+export const CHUNK_SPAN_SCAN_SHARE = 4;
+export const SCHEMA_VERSION = 12; // ADR-0002 decision 2: PRAGMA user_version; 2 = cost dedup index (D-M5-arch-2); 3 = chunks title + porter (D-SEARCH-3); 4 = trigram table + vocab (D-SEARCH-4); 5 = line_units (r3-ledger); 6 = path labels with forward slashes (D-PATH-LABEL-1); 7 = per-source line unit rowid span (D-1401-UNITS-SPAN-1); 8 = events.subagent (D-1437-STATS-ROW-1); 9 = events.call_id (D-1440-CC-SUBAGENT-1); 10 = state read index (D-1457-LEAN-READ-2); 11 = recall read index (D-1505-RECALL-READ-1); 12 = per-source chunk rowid span (D-1572-CHUNK-SPAN-1)
 export const RETENTION_IDLE_DAYS = 30; // impl/02 A-S1: row-level, age since last access
 export const RETENTION_SIZE_CAP_BYTES = 524288000; // impl/02 A-S2 (Q7b): 500 MB per project
 export const PROJECT_DEAD_IDLE_DAYS = 14; // DECISIONS-r9 V22 (#1024): project-level sweep, dead owner
+// D-SWEEP-REOPEN-1: a project the sweep found dead is renamed <key> + this + <pid> first; it is deleted only when a
+// second check there still finds it dead and no other connection has it open, else it goes back under its key.
+export const PROJECT_SWEEP_ASIDE_INFIX = ".sweep-";
 export const PROJECTS_DIR_NAME = "projects"; // PRD §4: <DATA_ROOT>/projects/<projectKey>/
 export const DB_FILE_NAME = "context.db"; // PRD §4: one SQLite file per project
 export const OWNERS_DIR_NAME = "owners"; // impl/02 §7, DEVIATIONS D-M1-T6-1: <projectDir>/owners/<serverId>.pid
@@ -393,8 +416,12 @@ export const HOOK_FAIL_TOOLS = Object.freeze({
 export function HOOK_FAIL_LINE(label: string, prefix: string): string { return `${DENY_PREFIX}the hook failed (${label}). Fix: run ${prefix}ctx_doctor.`; } // prefix: the host's own tool prefix (D-HL-NAMES-1)
 // D-1538-LITERAL-CALL-1 (#1538): each redirect shows one literal ctx_execute call that passes the schema as is, not the
 // signature form, which small models copied into the language field. Each text is no longer than before.
+/** #1620 D-1620-OMP-RANGE-HINT-1: the host whose read takes the line range in `path` (D-1392-OMP-RANGE-1), not offset/limit. */
+export const PATH_RANGE_AGENT = "omp";
 export const HOOK_FAIL_REDIRECT = Object.freeze({
   read: 'Read it in parts with offset and limit, or call ctx_execute({language:"shell",code:"head -50 FILE"}); print only the answer.',
+  // #1620 D-1620-OMP-RANGE-HINT-1: the read redirect for a host whose read takes the line range in the path (OMP).
+  readPath: 'Call read({"path":"FILE:1-200"}) or ctx_execute({language:"shell",code:"head -50 FILE"}); print only the answer.',
   shell: 'Call ctx_execute({language:"shell",code:"ls"}) or ctx_batch instead; only the part that matches your intent comes back.',
   grep: 'Call ctx_execute({language:"shell",code:"grep -rn x ."}), or ctx_index the files and query ctx_search.',
   fetch: "Index the URL with ctx_index and query it with ctx_search.",
@@ -510,6 +537,10 @@ export const UNITS_ANCESTOR_FACTOR = 8; // D-UNITS-BOUND-1: ancestor copies per 
 export const RECALL_QUERY_MAX_TERMS = 64;
 export const RECALL_UNIT_CANDIDATES = 64; // r3-ledger: line units read per recall query (one ranked FTS query)
 export const RECALL_RANK_MARGIN_MS = 1500; // D-1504-RECALL-ROOM-1: the unit ranking stops this long before HOOK_TIMEOUT_MS, counted from the hook run's start (D-1536-HOOK-RUN-1)
+// D-1623-RANK-START-1 (#1623): a unit ranking starts only this long after the hook run's start. Its first step (bm25's
+// document counts of the query terms over the whole line_units table) runs inside SQLite, where the deadline clock cannot
+// stop it; a ranking that starts this late leaves it a margin before the deadline (RECALL_RANK_MARGIN_MS) to run in.
+export const RECALL_RANK_START_MS = HOOK_TIMEOUT_MS - 2 * RECALL_RANK_MARGIN_MS;
 export const RECALL_SEEN_META_PREFIX = "recall_seen:"; // meta key + session id: JSON seq list already injected
 export const RECALL_OPEN_TAG = "<context_mode_recall>";
 export const RECALL_CLOSE_TAG = "</context_mode_recall>";
@@ -985,7 +1016,7 @@ export const UPGRADE_DATA_DELETED = "user data deleted"; // uninstall step 4 wit
 // No agent clones a branch: the agent's own updater (or npm for the setup-route agents) fetches the latest release.
 export const UPGRADE_HOST_COMMAND: Readonly<Record<AgentId, string>> = Object.freeze({
   "claude-code": "claude plugin marketplace update context-mode && claude plugin update context-mode@context-mode",
-  codex: "codex plugin marketplace upgrade context-mode",
+  codex: "codex plugin marketplace upgrade context-mode && context-mode setup --agents codex", // #1599: setup writes the hook trust Codex asks again
   gemini: "gemini extensions update context-mode",
   qwen: "qwen extensions update context-mode",
   pi: "pi update --extensions",
@@ -994,9 +1025,13 @@ export const UPGRADE_HOST_COMMAND: Readonly<Record<AgentId, string>> = Object.fr
   "copilot-cli": "npm i -g context-mode && context-mode setup --agents copilot-cli",
   vscode: "npm i -g context-mode && context-mode setup --agents vscode",
   kiro: "npm i -g context-mode && context-mode setup --agents kiro",
-  zcode: "npm i -g context-mode && context-mode setup --agents zcode",
+  zcode: "zcode plugins update context-mode@context-mode", // #1598: the marketplace plugin ZCode loads
   openclaw: "openclaw plugins update context-mode", // OpenClaw plugin update; the exact subcommand is host-specific and unverified
 });
+/** #1598 #1599: the npm route of an agent whose table entry is its plugin update (a bundle in no plugins/cache dir). */
+export const NPM_ROUTE_UPDATE = (agent: string): string => `npm i -g context-mode && context-mode setup --agents ${agent}`;
+/** #1598 #1599: the agents whose update command follows the running bundle: plugin cache, else the npm route. */
+export const PLUGIN_ROUTE_AGENTS: ReadonlySet<string> = new Set(["codex", "zcode"]);
 // D-RELEASE-COMMENT-CLI-1: the update of the context-mode CLI itself (setup, doctor and their issue reports run from it).
 export const CLI_UPDATE_COMMAND = "npm i -g context-mode";
 // D-1482-OC1-UPDATE-1 (#1482): OpenCode 1.19 (opencode-ai 1.19.6) updates a plugin with `plugin <module> --global --force`;
@@ -1036,6 +1071,10 @@ export const PI_LIST_COMMAND = "pi list"; // D-R38-PI-CMD-1: Pi's own command th
 // ADR-0026 decision 7 (D-OMP-DOCTOR-1): OMP's own plugin verbs and the host-limit info lines of the support matrix.
 export const OMP_LIST_COMMAND = "omp plugin list";
 export const OMP_ENABLE_COMMAND = "omp plugin enable context-mode";
+// #1574 D-1574-OMP-MARKET-1: the Marketplace route (`omp plugin marketplace add mksglu/context-mode`): catalog
+// context-mode, plugin context-mode. OMP's install verb takes plugin@catalog for a Marketplace plugin.
+export const OMP_MARKET_ID = "context-mode@context-mode";
+export const OMP_MARKET_INSTALL = "omp plugin install " + OMP_MARKET_ID;
 export const OMP_MIN_VERSION = "14.7.0"; // first OMP with systemPrompt: string[] (ADR-0026 decision 15)
 export const OMP_FLOOR_INFO = (v: string): string => `OMP ${v} is older than the tested floor ${OMP_MIN_VERSION}. Update it with: omp update`;
 export const OMP_CONTENT_INFO = "OMP keeps tool output in content; context-mode writes its notes there.";

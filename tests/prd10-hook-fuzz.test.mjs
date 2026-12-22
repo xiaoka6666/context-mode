@@ -104,7 +104,7 @@ describe("PRD-v2 section 10: seeded hook fuzz on every host", () => {
     opencode: { keys: [{ event: "type", session: "sessionID", tool: "tool", input: "args", result: "output", prompt: "message", cwd: "directory" }], events: ["context", "prompt", "execute.before", "execute.after", "compaction", "step-finish"] },
   };
   SPEC.omp = SPEC.pi; // ADR-0026 (D-OMP-ROW-1): OMP sends the Pi wire
-  SPEC.openclaw = SPEC.opencode; // the OpenClaw entry reads the OpenCode wire (type/sessionID/tool/args/output/message/directory)
+  SPEC.openclaw = { ...SPEC.opencode, keys: [{ event: "type", session: "sessionId", tool: "tool", input: "args", result: "output", prompt: "message", cwd: "directory" }] }; // the OpenClaw entry reads the OpenCode wire but with the camelCase sessionId (src/adapters/openclaw.ts:61 decodes p.sessionId)
   const PLAIN = new Set(["kiro", "pi", "opencode", "omp", "openclaw"]); // plain text hosts: deny by exit code 2 and text
   const PRE_TOOL = new Set(["PreToolUse", "preToolUse", "BeforeTool", "tool_call", "execute.before"]);
 

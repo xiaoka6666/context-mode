@@ -195,8 +195,17 @@ export default {
     // The one system payload of this session: the SessionStart text handleHook returns, then INSTRUCTIONS,
     // joined once and never recomputed (Q12, as on the OpenCode entry).
     function payloadFor(): Promise<string> {
-      payloadPromise ??= call({ type: "context", turn })
-        .then((out) => [out.stdout, INSTRUCTIONS].filter((s) => s !== "").join("\n\n"));
+      if (!payloadPromise) {
+        const pending = call({ type: "context", turn })
+          .then((out) => [out.stdout, INSTRUCTIONS].filter((s) => s !== "").join("\n\n"));
+        // A rejection must not be memoized: a transient SessionStart failure (e.g. a DB error inside
+        // handleHook) would otherwise poison the session payload for every later prompt build. Clear the
+        // slot so the next call retries; the before_prompt_build hint is lost only for that one turn.
+        payloadPromise = pending.catch((err) => {
+          payloadPromise = undefined;
+          throw err;
+        });
+      }
       return payloadPromise;
     }
 
@@ -226,7 +235,13 @@ export default {
             return { content: [{ type: "text", text: err instanceof CtxError ? err.toLine() : INTERNAL_ERROR_LINE }], isError: true };
           }
           // D-HF-INPROC-JOURNAL-1: the row the MCP server writes; an unresolved project has no DB, so no row.
-          if (project !== undefined) await journal(project, ctx, tool.name, reply);
+          // A journal write failure must not turn a successful tool call into a failure: the reply below is
+          // still returned, and a rejected execute here could make the host retry a side-effectful tool.
+          try {
+            if (project !== undefined) await journal(project, ctx, tool.name, reply);
+          } catch {
+            // Swallowed on purpose: journaling is best-effort after the tool already ran successfully.
+          }
           return { content: [{ type: "text", text: reply.text }], isError: reply.isError };
         },
       });
@@ -299,7 +314,7 @@ export default {
     if (typeof api.onDiagnosticEvent === "function") {
       api.onDiagnosticEvent((evt) => {
         if (evt?.type !== "model.usage") return;
-        void call({ type: "step-finish", turn });
+        void call({ type: "step-finish", turn }).catch(() => undefined);
       });
     }
 
@@ -366,13 +381,13 @@ export default {
           // recording instead of throwing: a thrown error re-queues the outbox row and retries forever.
           return Promise.resolve({ status: "committed" as const });
         }
-        commitDataRoot ??= resolveConfigDir(env);
-        const root = commitDataRoot;
-        // A failed commit (a disk error in atomicWriteFile) must not poison the chain: the host re-runs the same
-        // advancement key, and a rejected commitChain would reject every later key of this session. This call
-        // still surfaces its own rejection so the outbox re-queues it; the chain itself stays resolved, and
-        // recordTurnCommit is idempotent, so the re-run of the same key is safe.
-        const attempt = (commitChain ?? Promise.resolve()).then(() => ({ status: recordTurnCommit(root, key) }));
+        // resolveConfigDir is synchronous and can throw (mkdir/realpath failure). Run it inside the chain so
+        // the failure surfaces as a rejection the outbox re-queues, not a synchronous throw that bypasses
+        // both the commitChain catch and the host's outbox retry logic.
+        const attempt = (commitChain ?? Promise.resolve()).then(() => {
+          const root = commitDataRoot ?? (commitDataRoot = resolveConfigDir(env));
+          return { status: recordTurnCommit(root, key) };
+        });
         commitChain = attempt.catch(() => undefined);
         return attempt;
       },

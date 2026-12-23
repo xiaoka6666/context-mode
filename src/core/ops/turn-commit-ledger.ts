@@ -36,9 +36,10 @@ export function recordTurnCommit(dataRoot: string, advancementKey: string): "com
   const file = join(dataRoot, TURN_COMMIT_LEDGER_FILE);
   const ledger = readLedger(file);
   if (Object.hasOwn(ledger, advancementKey)) return "duplicate";
-  const next: Record<string, LedgerEntry> = {};
-  for (const [key, entry] of Object.entries(ledger)) next[key] = entry;
-  next[advancementKey] = { committedAt: new Date().toISOString() };
+  // Computed-key assignment on an object literal uses CreateDataProperty, so a host-supplied key such
+  // as "__proto__" becomes a plain own property; a later `next[key] = value` would instead run the
+  // __proto__ setter, losing the commit from Object.keys/JSON.stringify/hasOwn (and re-committing forever).
+  const next: Record<string, LedgerEntry> = { ...ledger, [advancementKey]: { committedAt: new Date().toISOString() } };
   const keys = Object.keys(next);
   while (keys.length > MAX_LEDGER_KEYS) delete next[keys.shift() as string]; // shift() = the oldest insertion
   atomicWriteFile(file, JSON.stringify(next));

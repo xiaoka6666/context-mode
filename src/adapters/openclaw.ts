@@ -44,7 +44,10 @@ function record(v: unknown): Record<string, unknown> {
 // The entry passes the result text as `output` (the host's `result`, else its older `output` field) and the
 // failure flag as `isError` (the host's `error` string folded into it).
 function readResult(p: Record<string, unknown>): ToolResultInfo {
-  const text = p.output === undefined ? "" : typeof p.output === "string" ? p.output : JSON.stringify(p.output);
+  let text: string;
+  if (p.output === undefined) text = "";
+  else if (typeof p.output === "string") text = p.output;
+  else text = JSON.stringify(p.output);
   const info: ToolResultInfo = { isError: p.isError === true, bytes: Buffer.byteLength(text), text };
   if (typeof p.exitCode === "number") info.exitCode = p.exitCode;
   return info;
@@ -88,6 +91,9 @@ export function encode(ev: CanonicalHookEvent, d: Decision, _extra?: string): Ho
     case "ask":
       // D-1465-CC-ASK-1: permissions.ask is a Claude Code rule. OpenClaw's hook channel has no ask
       // prompt, so degrade to deny instead of silently allowing an approval the user asked for.
+      // Mirror the deny event guard: only execute.before can block. An ask on any other event must not
+      // inject the reason as stdout — after_tool_call would overwrite the host's tool result with it.
+      if (ev.event !== "PreToolUse") return { stdout: "", exitCode: 0 };
       return { stdout: d.reason, exitCode: 2 };
     case "replace":
       return { stdout: ev.event === "PostToolUse" ? d.output : "", exitCode: 0 };

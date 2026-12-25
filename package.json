@@ -1,6 +1,6 @@
 {
   "name": "context-mode",
-  "version": "2.2.23",
+  "version": "2.2.24",
   "type": "module",
   "description": "Context window saver for 12 coding agents. Local and free: sandboxed code execution, FTS5 search, session continuity.",
   "author": "Mert Koseoglu",
@@ -49,7 +49,7 @@
     "openclaw": "^2026.12.2",
     "toml-eslint-parser": "1.0.3",
     "typescript": "^5.7.0",
-    "zod": "^3.25.0"
+    "zod": "^4.6.7"
   },
   "engines": {
     "node": ">=24.15.0"

@@ -743,14 +743,25 @@ describe("ADR-0013 repo: scheduled workflows", () => {
     assert.ok(!y.includes("check-branch-protection"), "GET branches/main/protection needs the Administration permission");
   });
 
-  test("weekly.yml: npm audit omits dev deps at level high, after the dev install (D-M6-arch-1)", () => {
+  test("weekly.yml: npm audit at level high, after the dev install (D-M6-arch-1, D-1630-WEEKLY-AUDIT-1)", () => {
     const l = lines(read(".github/workflows/weekly.yml"));
     const setup = l.indexOf("- uses: actions/setup-node@v4");
     assert.ok(setup > 0);
     assert.equal(l[setup + 1], 'with: { node-version: "24.15.0" }');
-    const audit = l.indexOf("- run: npm audit --omit=dev --audit-level=high");
+    const audit = l.indexOf("- run: npm audit --audit-level=high");
     assert.ok(audit > l.indexOf("- run: node scripts/ci-install.mjs"), "audit after the install");
     assert.ok(!l.includes("- run: npm install && npm audit --audit-level=high"));
+  });
+
+  // #1630 D-1630-WEEKLY-AUDIT-1: every package sits in devDependencies (esbuild bundles the shipped ones), so
+  // `npm audit --omit=dev` audited zero packages every week. The audit covers the tree the bundle is built from.
+  test("[#1630] D-1630-WEEKLY-AUDIT-1: weekly npm audit covers the installed tree the bundle is built from, at level high", () => {
+    const pkg = JSON.parse(read("package.json"));
+    const l = lines(read(".github/workflows/weekly.yml"));
+    const audits = l.filter((x) => x.includes("npm audit"));
+    assert.deepEqual(audits, ["- run: npm audit --audit-level=high"], "one audit of the full tree");
+    if (Object.keys(pkg.dependencies ?? {}).length === 0) assert.ok(!audits.some((x) => x.includes("--omit=dev")), "--omit=dev leaves nothing to audit");
+    for (const shipped of ["@modelcontextprotocol/server", "zod", "htmlparser2"]) assert.ok(shipped in pkg.devDependencies, shipped);
   });
 
   test("weekly.yml: no secrets, no npx, no publish", () => {
@@ -1676,6 +1687,20 @@ describe("ADR-0015 / ADR-0024 repo: no dev folders, no v2 dir names (D-REPO-CLEA
     const short = "https://github.com/mksglu/context-mode/blob/274600e2/tickets/x.md";
     assert.equal(pinned(short, short.indexOf("tickets/")), false);
     assert.deepEqual(unpinned("a tickets/x and my-tickets/y", "tickets/"), [2]);
+  });
+
+  // #1643 D-1643-GITIGNORE-DEAD-1: v1 cleanup (6eb1617e) deleted configs/, the hook bundles and the pricing tools, but
+  // .gitignore kept their rules, which read as live parts of the layout. An un-ignore names a tracked file; no rule
+  // names a path of the deleted v1 tree.
+  test("[#1643] D-1643-GITIGNORE-DEAD-1: every .gitignore un-ignore names a tracked file, and no rule names a deleted v1 path", () => {
+    const rules = readFileSync(path.join(ROOT, ".gitignore"), "utf8").split("\n").map((l) => l.trim()).filter((l) => l !== "" && !l.startsWith("#"));
+    for (const r of rules.filter((l) => l.startsWith("!"))) {
+      const f = r.startsWith("!/") ? r.slice(2) : r.slice(1); // a leading "/" anchors the rule at the repo root
+      assert.ok(tracked.includes(f) || tracked.some((t) => t.startsWith(f.endsWith("/") ? f : `${f}/`)), `${r} un-ignores a path the tree does not have`);
+    }
+    for (const dead of [".bundle.mjs", "configs/", "tools/pricing/"]) assert.ok(!rules.some((l) => l.includes(dead)), `a rule names ${dead}`);
+    const text = readFileSync(path.join(ROOT, ".gitignore"), "utf8");
+    for (const gone of [".mcp.json.example", "src/session/", "/ctx-upgrade"]) assert.ok(!text.includes(gone), `a comment names ${gone}`);
   });
 });
 
@@ -2626,6 +2651,19 @@ describe("ADR-0015 repo: README stats job and brand (D-README-STATS-1)", () => {
     const alt = readme.slice(readme.indexOf('src="docs/assets/readme/hero-light.png" alt="') + 46).split('"')[0];
     for (const need of ["99.4%", "g-session-total", "e-long-session", "estimate"]) assert.ok(alt.includes(need), `hero alt lacks ${need}`);
     datedRow("D-README-HERO-2", "kocaman 10 yaziyor kime ne");
+  });
+
+  // #1637 D-1637-HERO-ALT-COUNT-1: c9400cb8 ("11 agents everywhere") rendered the hero for OMP but left the alt text at
+  // 10. The alt counts the agents the product ships, as hero.html names them.
+  test("[#1637] D-1637-HERO-ALT-COUNT-1: the README hero alt counts every shipped agent", () => {
+    const readme = readRepo("README.md");
+    for (const png of ["hero-light.png", "hero-dark.png"]) {
+      const at = readme.indexOf(`src="docs/assets/readme/${png}" alt="`);
+      if (at < 0) continue;
+      const alt = readme.slice(at + `src="docs/assets/readme/${png}" alt="`.length).split('"')[0];
+      assert.ok(alt.includes(`Runs in ${AGENT_IDS.length} coding agents`), `${png} alt: ${alt.slice(-60)}`);
+    }
+    assert.ok(readme.includes(`src="docs/assets/readme/hero-light.png" alt="`));
   });
 
   test("render guard: the page must say it drew 2+ points and a non-empty path, else render.mjs exits 1 (D-README-STAR-1)", async () => {

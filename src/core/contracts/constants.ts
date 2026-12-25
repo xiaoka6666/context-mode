@@ -260,6 +260,10 @@ export const PATHEXT_DEFAULT = ".COM;.EXE;.BAT;.CMD"; // impl/03 §2 step 3: Win
 // and the time one `<alias> --version` run gets (the Store installer stub answers in about 200 ms, a working alias in about 100 ms).
 export const WIN_APP_ALIAS_DIR = "windowsapps";
 export const APP_ALIAS_PROBE_TIMEOUT_MS = 5000;
+// #1634 D-1634-NPM-TIMEOUT-1: the time upgrade gives each npm step, as the gh steps carry 10 s and 60 s. A global install
+// that has not finished in ten minutes is stuck; `npm root -g` reads one config value.
+export const NPM_INSTALL_TIMEOUT_MS = 600_000;
+export const NPM_ROOT_TIMEOUT_MS = 60_000;
 export const FETCH_MAX_HOPS = 5; // impl/03 §6 step 5: redirect hops; one more is FETCH_FAILED
 export const SOURCE_LABEL_MAX_CHARS = 80; // impl/04 §2.3 step 15, §4 step 7: label = "<tool>:" + first line of the code, at most 80 chars
 // D-1337-EXIT-SETTLE-1: appended to a ctx_execute reply when the command exited but a background process still held its output pipes.
@@ -716,7 +720,15 @@ export const RELEASE_TAG_PATTERN = "v*"; // release tags: v1.0.169, v2.0.0-next.
 export const RELEASE_TAG_REF_PREFIX = "refs/tags/v"; // ls-remote ref of a release tag; the rest is the version
 export const D1_GIT_CHECK_FIX = `git ls-remote --tags --refs ${RELEASE_REPO_URL} "${RELEASE_TAG_PATTERN}"`; // UNKNOWN: check by hand
 export const D1_NPM_CHECK_FIX = "npm view context-mode dist-tags"; // UNKNOWN with git missing: check by hand
-export const D1_REGISTRY_URL = "https://registry.npmjs.org/-/package/context-mode/dist-tags"; // {"latest":..,"next":..}
+// #1645 D-1645-NPM-REGISTRY-1: D1 asks the registry npm installs from: npm_config_registry, then `registry=` in the user
+// .npmrc, then in the global npmrc (<prefix>/etc/npmrc); registry.npmjs.org when none sets one.
+export const NPM_DEFAULT_REGISTRY = "https://registry.npmjs.org/";
+export const D1_DIST_TAGS_PATH = "-/package/context-mode/dist-tags"; // {"latest":..,"next":..}, under the registry URL
+export const D1_REGISTRY_URL = NPM_DEFAULT_REGISTRY + D1_DIST_TAGS_PATH;
+export const NPMRC_FILE = ".npmrc";
+export const NPM_GLOBAL_RC: readonly string[] = Object.freeze(["etc", "npmrc"]); // under the npm prefix
+export const D1_NPM_CAUSE_HEAD = "npm registry"; // every npm cause starts with it; a configured registry adds its host after it
+export function D1_SOURCE_NPM_AT(host: string): string { return `npm (${host})`; }
 export const D1_PRERELEASE_SEP = "-"; // 2.0.0-next.26: the text after "-" up to "." is the dist-tag
 export const D1_DEFAULT_TAG = "latest"; // a version with no prerelease part
 export const GIT_LS_REMOTE = "ls-remote"; // git ls-remote --tags --refs <RELEASE_REPO_URL> v*
@@ -1103,6 +1115,7 @@ export const SETUP_BACKUP_DIR_NAME = "backups"; // <data root>/backups/<run id>/
 export const SETUP_MANIFEST_FILE = "manifest.json"; // #1327 D-1327-CODEX-ENV-1: the doctor reads which Codex config.toml setup wrote
 export const CODEX_HOME_ENV = "CODEX_HOME"; // D-N6-CODEX-HOME-2: Codex reads config.toml and hooks.json from here (default ~/.codex)
 export const COPILOT_HOME_ENV = "COPILOT_HOME"; // D-WIN-COPILOT-HOME-1: Copilot CLI replaces ~/.copilot as a whole with it (hooks/, skills/)
+export const COPILOT_SESSION_CWD_ENV = "COPILOT_SESSION_CWD"; // D-1646-COPILOT-SESSION-CWD-1: the session folder Copilot CLI (1.0.129) gives a plugin server it starts in the plugin dir
 export const GEMINI_CLI_HOME_ENV = "GEMINI_CLI_HOME"; // D-R38-GEMINI-HOME-1: gemini-cli homedir() reads it before os.homedir(); <it>/.gemini holds settings.json and extensions/
 export const KIRO_HOME_ENV = "KIRO_HOME"; // D-WIN-KIRO-HOME-1: Kiro CLI V3 global dir override (hooks/, settings/mcp.json, skills/, agents/); default ~/.kiro
 export const OPENCODE_CONFIG_DIR_ENV = "OPENCODE_CONFIG_DIR"; // D-WIN-OPENCODE-DIR-1: OpenCode custom config dir (opencode.json, skills/)

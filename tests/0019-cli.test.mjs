@@ -235,6 +235,20 @@ describe("ADR-0019 cli", () => {
       assert.match(b.stderr, /--agents needs a value/);
     });
 
+    // #1634 D-1634-AGENTS-EMPTY-1: an --agents value that names no agent (",", " , ") is a usage error, as an unknown
+    // name is; never "No agents found" with exit 0, which a script reads as success. Nothing is written.
+    test("[#1634] D-1634-AGENTS-EMPTY-1: --agents with no agent name in it is a usage error (2) that names the flag", (t) => {
+      const s = sandbox(t);
+      const before = snapshot(s.home);
+      for (const [cmd, v] of [["doctor", ","], ["setup", " , "], ["upgrade", ",,"]]) {
+        const r = run(s, [cmd, "--yes", "--agents", v]);
+        assert.equal(r.status, 2, `${cmd} --agents "${v}": ${r.stdout}${r.stderr}`);
+        assert.ok(r.stderr.includes("--agents names no agent."), r.stderr);
+        assert.equal(r.stdout.includes("No agents found"), false, r.stdout);
+      }
+      assert.deepEqual(snapshot(s.home), before);
+    });
+
     test("[D-UNSUPPORTED-HOSTS-1] cli/setup: every unsupported host name gets the clear line, exit 2, nothing written; unknown names list the supported agents", (t) => {
       const s = sandbox(t);
       const before = snapshot(s.home);
@@ -441,6 +455,25 @@ describe("ADR-0019 cli", () => {
       fakeBin(s, "npm", `echo "npm $*" >> "$LOG"\nif [ "$1" = root ]; then echo "${root}"; fi\nexit 0`);
       return dir;
     }
+
+    // #1634 D-1634-NPM-TIMEOUT-1: upgrade's npm steps end at a named timeout, as the gh steps do; a stuck npm is a
+    // timeout the FAIL line names, never a CLI that waits forever.
+    test("[#1634] D-1634-NPM-TIMEOUT-1: an npm step of upgrade that hangs ends at its timeout and says so", { skip: process.platform === "win32" && "fake npm is an sh script" }, async (t) => {
+      const { npmStep } = await import("../src/cli/commands.ts");
+      const { NPM_INSTALL_TIMEOUT_MS, NPM_ROOT_TIMEOUT_MS } = await import("../src/core/contracts/constants.ts");
+      assert.ok(NPM_INSTALL_TIMEOUT_MS > 0 && NPM_ROOT_TIMEOUT_MS > 0 && NPM_ROOT_TIMEOUT_MS <= NPM_INSTALL_TIMEOUT_MS);
+      const s = sandbox(t);
+      fakeBin(s, "npm", "exec sleep 30");
+      const npm = path.join(s.bin, "npm");
+      const t0 = Date.now();
+      const r = npmStep(npm, ["i", "-g", "context-mode@latest"], s.env, 300);
+      assert.ok(Date.now() - t0 < 10_000, "the step ends at its timeout");
+      assert.equal(r.timedOut, true);
+      assert.equal(r.why, "did not finish in 0.3 s");
+      fakeBin(s, "npm", `echo "/r"; echo "boom" >&2; exit 3`);
+      const ok = npmStep(npm, ["root", "-g"], s.env, 10_000);
+      assert.deepEqual([ok.status, ok.timedOut, ok.stdout.trim(), ok.why], [3, false, "/r", "boom"]);
+    });
 
     // #1600 D-1600-UPGRADE-NODE-1: upgrade on a Node below the floor says the one NODE_TOO_OLD line before npm runs, as
     // setup and doctor do (D-NODE-OLD-1); the working install stays.

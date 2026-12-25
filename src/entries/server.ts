@@ -12,6 +12,7 @@ import { AGENT_IDS, type AgentId } from "../core/contracts/agents.ts";
 import {
   HOST_PID_ENV, HOST_SESSION_ENV, HOST_SESSION_META, INTERNAL_ERROR_LINE, NODE_MIN, OWNER_STOP_EXT, OWNERS_DIR_NAME, PROJECTS_DIR_NAME, RUN_SESSION_PREFIX, SERVER_KEY, TOOLS_TTL_MS,
   UPGRADE_STOP_DELAY_MS, DOCTOR_TOOL_NAME, JOURNAL_SKIPPED_LINE, JOURNAL_REPLY_WAIT_MS, ROOTS_TIMEOUT_MS, VSCODE_WORKSPACE_VAR, WORKSPACE_FOLDER_FLAG,
+  COPILOT_SESSION_CWD_ENV,
 } from "../core/contracts/constants.ts";
 import { CtxError } from "../core/contracts/errors.ts";
 import type { DbHandle, ProjectContext, ToolContext, ToolReply } from "../core/contracts/types.ts";
@@ -20,6 +21,8 @@ import { journalWriter } from "../core/journal/writer.ts";
 import { installExitGuard, requestDrain, type RequestDrain } from "../core/lifecycle/exit.ts";
 import { resolveConfigDir } from "../core/project/config-dir.ts";
 import { resolveProject, resolveProjectFrom } from "../core/project/resolve.ts";
+import { ownBundleDir } from "../core/ops/bundle-dir.ts";
+import { bundleVersion } from "../core/ops/doctor-env.ts";
 import { unsupportedHostOf } from "../core/ops/unsupported-host.ts";
 import { retentionPlan, sweepDeadProjects } from "../core/store/cleanup.ts";
 import { closeDb, openDb } from "../core/store/db.ts";
@@ -34,12 +37,17 @@ import { isEntry } from "./is-entry.ts";
 export { INSTRUCTIONS };
 
 // §5 step 1a-1d. Re-run per call (Assumption A3); no clientInfo read.
+// #1641 D-1641-AGENT-ONCE-1: an unknown value is reported once per process, not on every call.
+const reportedAgents = new Set<string>();
 function resolveAgent(argv: readonly string[], env: NodeJS.ProcessEnv): AgentId | undefined {
   let afterFlag = false;
   for (const arg of argv) {
     if (afterFlag) {
       const known = AGENT_IDS.find((a) => a === arg);
-      if (known === undefined) console.error("context-mode: unknown --agent " + arg);
+      if (known === undefined && !reportedAgents.has(arg)) {
+        reportedAgents.add(arg);
+        console.error("context-mode: unknown --agent " + arg);
+      }
       return known;
     }
     afterFlag = arg === "--agent";
@@ -47,6 +55,15 @@ function resolveAgent(argv: readonly string[], env: NodeJS.ProcessEnv): AgentId 
   if (env.CLAUDE_PROJECT_DIR !== undefined) return "claude-code";
   return undefined; // §5 step 1c-1d: a spawn-cwd agent also passes --agent at install; else unresolved
 }
+
+// #1642 D-1642-SERVER-VERSION-1: serverInfo names the installed version, the one in the bundle's own package.json (as
+// ctx_doctor D1 reads it); "dev" only where there is none. Read once, at the first initialize.
+let ownVersion: string | undefined;
+function serverVersion(): string {
+  ownVersion ??= bundleVersion(ownBundleDir()) ?? SERVER_DEV_VERSION;
+  return ownVersion;
+}
+const SERVER_DEV_VERSION = "dev";
 
 // §5 step 2a: compare dotted versions as numbers, not strings (numeric collation, no parsing).
 const NUMERIC = new Intl.Collator("en", { numeric: true });
@@ -205,13 +222,21 @@ function scratchpadOf(meta: Record<string, unknown> | undefined, env: NodeJS.Pro
   const uid = process.getuid?.();
   const envKey = HOST_SESSION_ENV[CC_AGENT];
   const sid = metaString(meta, CC_SESSION_META) ?? (envKey === undefined ? undefined : env[envKey]);
-  if (uid === undefined || sid === undefined || sid === "" || sid === "." || sid === ".." || sid.includes("/")) return undefined;
+  // #1633 D-1633-SCRATCHPAD-GUARD-1: a backslash is no Claude Code session id character (it is a separator on Windows).
+  if (uid === undefined || sid === undefined || sid === "" || sid === "." || sid === ".." || sid.includes("/") || sid.includes("\\")) return undefined;
   const userDir = join(env[CC_TMP_ENV] || CC_TMP_DEFAULT, CC_USER_DIR_PREFIX + uid);
   const key = userDir + "\0" + sid;
   const hit = scratchpads.get(key);
   if (hit !== undefined) return hit;
   if (!ownDir(userDir, uid)) return undefined;
-  for (const slug of readdirSync(userDir)) {
+  // #1633 D-1633-SCRATCHPAD-GUARD-1: a user folder that cannot be listed (or is gone by now) holds no scratchpad.
+  let slugs: string[];
+  try {
+    slugs = readdirSync(userDir);
+  } catch {
+    return undefined;
+  }
+  for (const slug of slugs) {
     const sessionDir = join(userDir, slug, sid);
     const dir = join(sessionDir, CC_SCRATCHPAD_DIR);
     if (!ownDir(dir, uid) || !ownDir(sessionDir, uid) || !ownDir(join(userDir, slug), uid)) continue;
@@ -286,6 +311,12 @@ export function workspaceCwdOf(meta: Record<string, unknown> | undefined, spawnC
   if (fromHost !== undefined) return fromHost;
   if (script === undefined || script === "") return spawnCwd;
   return realOrSame(spawnCwd) === realOrSame(dirname(script)) ? "" : spawnCwd;
+}
+
+/** D-1646-COPILOT-SESSION-CWD-1 (#1646): Copilot CLI starts a plugin's server in the plugin dir with no roots and no
+ *  workspace in _meta; the session folder is COPILOT_SESSION_CWD. Only that host, only when the spawn cwd was the bundle. */
+export function sessionCwdOf(agent: AgentId | undefined, env: NodeJS.ProcessEnv, cwd: string): string {
+  return cwd === "" && agent === "copilot-cli" ? (env[COPILOT_SESSION_CWD_ENV] ?? "") : cwd;
 }
 
 // §5 step 7d: one line to the client, the stack to stderr only.
@@ -406,7 +437,7 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
       };
       // §5 step 6a, 7a: resolved lazily, at most once per call, never cached across calls.
       let cwd: string | undefined;
-      const cwdOf = (): string => (cwd ??= workspaceCwdOf(meta, process.cwd(), process.argv[1]));
+      const cwdOf = (): string => (cwd ??= sessionCwdOf(agent, env, workspaceCwdOf(meta, process.cwd(), process.argv[1])));
       // D-1529-PI-SERVER-CWD-1 (#1529): pi and omp declare pi:ctx.cwd; on the MCP route the dir the server works in is
       // that ctx.cwd (the one source the hook path passes too). "" (the bundle dir) stays missing: NO_PROJECT.
       const piSource = agent !== undefined && getAdapter(agent).projectSource === "pi:ctx.cwd";
@@ -498,7 +529,7 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
   // and server/discover (2026-07-28) answer from the same INSTRUCTIONS bytes (ADR-0007 d3, GS9).
   function createServer(): McpServer {
     const server = new McpServer(
-      { name: SERVER_KEY, version: "dev" }, // DEVIATIONS: no version constant in contracts yet
+      { name: SERVER_KEY, version: serverVersion() }, // #1642 D-1642-SERVER-VERSION-1
       {
         instructions: INSTRUCTIONS,
         capabilities: { experimental: { [CODEX_SANDBOX_STATE_META]: {} } },

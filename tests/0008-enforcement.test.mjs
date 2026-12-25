@@ -1954,6 +1954,17 @@ describe("ADR-0001 PreToolUse routing (ported from v1)", () => {
     for (const c of ["./gradlew build", "gradle test", "mvn package", "./mvnw verify", "sbt compile", "./sbt test"]) assert.equal(kind(c), "deny", c);
   });
 
+  // #1647 D-1647-WIN-LAUNCHER-1: on Windows the build tools and curl/wget are typed with their launcher names
+  // (mvn.cmd, gradlew.bat, curl.exe) or as a quoted Windows path. They are the same commands: the same size-guess
+  // deny, and the same silent-to-file and bounded-sink allows. Other words that only contain the name stay allowed.
+  test("[#1647] D-1647-WIN-LAUNCHER-1: Windows launcher names (.cmd, .bat, .exe, a quoted Windows path) are the same build and curl commands", () => {
+    for (const c of ["mvn.cmd package", "./mvnw.cmd verify", "gradle.bat test", "./gradlew.bat build", "GRADLEW.BAT build", "sbt.bat compile",
+      '"C:\\Program Files\\Maven\\bin\\mvn.cmd" package', "curl.exe -s https://x.io/a.json", "wget.exe -qO- https://x.io/d.json",
+      "sudo mvn.cmd package"]) assert.equal(kind(c), "deny", c);
+    for (const c of ["curl.exe -sL -o out.bin https://x.io/f", "curl.exe -s https://x.io | head -c 200", "curl.exe -s https://x.io | head.exe -c 200",
+      "wget.exe -q -O out.tar https://x.io/f", "echo mvn.cmd", "mvn.cmdx package", "ls gradlew.bat.bak", "notepad.exe build.gradle"]) assert.notEqual(kind(c), "deny", c);
+  });
+
   test("core-routing: build-tool names inside quotes or longer words are not builds", () => {
     for (const c of ['echo "run gradle build later"', "ls gradle-wrapper-config", "echo mvnDocker"]) assert.notEqual(kind(c), "deny", c);
   });
@@ -2054,7 +2065,7 @@ describe("ADR-0008 privacy: network call sites in src (D-PRIVACY-NET-1)", { conc
   const ALLOWED = {
     "src/cli/commands.ts": ['spawnSync("gh"', "spawnSync(npm"], // gh issue create after a keypress (debug report); npm i -g in `context-mode upgrade`
     "src/core/contracts/constants.ts": ["fetch(", "GIT_LS_REMOTE", "GIT_CLONE_ARGS"], // the constants themselves (FETCH_CALL is a deny pattern)
-    "src/core/ops/doctor-env.ts": ["fetch(", "GIT_LS_REMOTE"], // doctor D1: GET registry.npmjs.org/-/package/context-mode/dist-tags; after an npm failure, git ls-remote --tags --refs <release repo> v* (D-DOCTOR-D1-TAGS-1)
+    "src/core/ops/doctor-env.ts": ["fetch(", "GIT_LS_REMOTE"], // doctor D1: GET <the registry npm uses: npm_config_registry or .npmrc, else registry.npmjs.org>/-/package/context-mode/dist-tags (#1645); after an npm failure, git ls-remote --tags --refs <release repo> v* (D-DOCTOR-D1-TAGS-1)
     "src/core/sandbox/fetch.ts": ["node:http", "node:net", "node:tls", "node:dns"], // ctx_index / ctx_fetch of a URL the agent asks for
   };
   const codeLines = (text) => text.split("\n").filter((l) => {

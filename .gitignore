@@ -40,3 +40,5 @@ context-mode-guidance-*/
 .cw/
 /.cocoindex_code/
 /.kilo/
+# hook error logs land under the project dir when HOME is unset (tests run that way)
+.context-mode/

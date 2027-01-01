@@ -11,7 +11,7 @@ import type { PluginHook } from "./codex-trust.ts";
 import { listCopilotHooks } from "./copilot-hooks.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -310,14 +310,15 @@ function planHookFile(row: CheckRow, hf: HookFile): FileEdit | undefined {
       }
       const list = isObj(group) ? group.hooks : undefined;
       if (!Array.isArray(list)) continue;
+      let removed = 0; // hooks this group lost to setup's own v1 command removal
       for (let h = list.length - 1; h >= 0; h--) {
         const cmd = isObj(list[h]) ? (list[h] as Json).command : undefined;
         if (typeof cmd !== "string" || !cmd.includes(V1_HOOK_MARK)) continue;
         const at = `hooks.${event}[${g}].hooks[${h}].command`;
         if (hf.mode === "rewrite") { (list[h] as Json).command = want; changes.push({ file: hf.file, path: at, before: cmd, after: want }); }
-        else { list.splice(h, 1); changes.push({ file: hf.file, path: at, before: cmd, after: null }); }
+        else { list.splice(h, 1); removed++; changes.push({ file: hf.file, path: at, before: cmd, after: null }); }
       }
-      if (list.length === 0) groups.splice(g, 1);
+      if (list.length === 0 && removed > 0) groups.splice(g, 1); // an already empty group stays: nothing of ours was in it
     }
   }
   if (!changes.length) return undefined;
@@ -920,7 +921,7 @@ function listState(row: CheckRow, ctx: SetupContext): ListState {
     // install on a first run), so the list can miss the budget. The packages[] entry `pi install` wrote (D-R38-PI-D3-1) is
     // what pi loads: with it the list check is a WARN that names the timeout and the file; without it the check stays red.
     if (row.id === "pi") {
-      const file = piInstalledIn(env, ctx.home, ctx.pkgDir, process.cwd());
+      const file = piInstalledIn(env, ctx.home, ctx.pkgDir, ctx.cwd ?? process.cwd());
       return { check: file
         ? { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the packages[] entry in ${file} on disk` }
         : { name: "list", ok: false, detail: `${late}, and ${piUserSettings(env, ctx.home)} does not list context-mode; run it in a terminal` }, status: undefined };
@@ -941,7 +942,7 @@ function listState(row: CheckRow, ctx: SetupContext): ListState {
     // without it the check stays red, so setup installs and doctor says "not set up".
     const c = row.copy;
     if (c) {
-      const live = liveClaudeInstall(claudeDirOf(env, ctx.home), process.cwd());
+      const live = liveClaudeInstall(claudeDirOf(env, ctx.home), ctx.cwd ?? process.cwd());
       return live
         ? { check: { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the ${live.key} entry in ${c.file} on disk` }, status: live.enabled ? "enabled" : "disabled" }
         : { check: { name: "list", ok: false, detail: `${late}, and ${c.file} has no ${c.plugin} entry whose installPath is on disk; run it in a terminal` }, status: undefined };
@@ -974,10 +975,10 @@ const DISABLE_ALL_HOOKS = "disableAllHooks";
 const SETTINGS_FILES = ["settings.json", "settings.local.json"];
 /** D-CC-HOOKS-RUN-1 (live, 2.1.274): `disableAllHooks: true` in the user settings or in <project>/.claude/ stops every
  *  hook, plugin hooks included. Returns the file that sets it (a file that is not JSON is the host's own error). */
-function disabledBySettings(row: CheckRow): string | undefined {
+function disabledBySettings(row: CheckRow, cwd: string): string | undefined {
   const c = row.copy;
   if (!c) return undefined;
-  const dirs = [path.dirname(path.dirname(c.file)), path.join(process.cwd(), ".claude")];
+  const dirs = [path.dirname(path.dirname(c.file)), path.join(cwd, ".claude")];
   for (const dir of dirs) {
     for (const name of SETTINGS_FILES) {
       const file = path.join(dir, name);
@@ -992,11 +993,11 @@ function disabledBySettings(row: CheckRow): string | undefined {
 }
 
 /** D-CC-HOOKS-RUN-1: Claude Code runs plugin hooks only while the plugin is enabled and hooks are not switched off. */
-function hookEnabledCheck(row: CheckRow, status: PluginStatus): Check | undefined {
+function hookEnabledCheck(row: CheckRow, status: PluginStatus, cwd: string): Check | undefined {
   const c = row.copy;
   if (!c) return undefined;
   if (status === "disabled") return { name: "hook-enabled", ok: false, detail: `${c.plugin} is installed but disabled in ${c.bin}, so its hooks do not run; run: ${c.bin} ${c.enable.join(" ")}` };
-  const file = disabledBySettings(row);
+  const file = disabledBySettings(row, cwd);
   if (file) return { name: "hook-enabled", ok: false, detail: `${file} sets ${DISABLE_ALL_HOOKS}, so ${c.host} runs no hooks; remove "${DISABLE_ALL_HOOKS}" from it` };
   return { name: "hook-enabled", ok: true };
 }
@@ -1634,7 +1635,7 @@ function geminiGate(n: NativePlugin, ctx: SetupContext, workspaceOff: boolean): 
     const fix = `${n.bin} ${n.enable.join(" ")} --scope workspace`;
     return { detail: `gemini lists context-mode disabled for this workspace, so it runs no hook; run ${fix}`, fix };
   }
-  return geminiSettingsGate(ctx.env, ctx.home, process.cwd(), version);
+  return geminiSettingsGate(ctx.env, ctx.home, ctx.cwd ?? process.cwd(), version);
 }
 
 /** hook-registered says FAIL when a host setting stops the installed hooks; the check carries the gate's fix (#1615). */
@@ -1718,7 +1719,7 @@ async function enableCopilotHooks(row: CheckRow, ctx: SetupContext, run: Run): P
   run.write(row.id, settings, raw, raw === undefined ? edit.text : withLayout(edit.text, hostLayout(raw)), { format: "jsonc", changes: edit.edits });
   return edit.edits.map((e) => ({ file: settings, ...e }));
 }
-const isObjSetup = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const isObjSetup = isObj; // one guard for one shape
 
 /** D-OMP-DOCTOR-PERF-1: one doctor call reads the host list at most once; plan and verify share it. Never kept past the call. */
 function listOnce(row: CheckRow, ctx: SetupContext): () => ListState {
@@ -1737,14 +1738,14 @@ async function verifyRow(row: CheckRow, ctx: SetupContext, list: () => ListState
   checks.push(await mcpCheck(row.serverCommand, env));
   if (row.hookCommand) checks.push(hookCheck(row, env));
   checks.push(ls.noList ? linkedExtension(row, ctx) : hookRegisteredCheck(row, env, l));
-  const en = hookEnabledCheck(row, ls.status);
+  const en = hookEnabledCheck(row, ls.status, ctx.cwd ?? process.cwd());
   if (en) checks.push(en);
   if (row.copilotSettings) checks.push(await copilotEnabledCheck(row, ctx));
   checks.push(hookRunsCheck(row, env), hookSeenCheck(row, dataRootOf(env, ctx.home)), skillsCheck(row, ctx.pkgDir));
   // D-NI-PI-GATE-1: a packages[] extensions filter keeps pi from loading the listed package's hooks.
-  if (row.id === "pi") return withHookGate(checks, piSettingsGate(env, ctx.home, ctx.pkgDir, process.cwd()));
+  if (row.id === "pi") return withHookGate(checks, piSettingsGate(env, ctx.home, ctx.pkgDir, ctx.cwd ?? process.cwd()));
   // D-NI-VSCODE-GATE-1: chat.useHooks false, a hookFilesLocations that drops ~/.copilot/hooks, or a managed policy keeps VS Code from running the hook file.
-  if (row.id === "vscode") return withHookGate(checks, vscodeSettingsGate(env, ctx.home, process.cwd()));
+  if (row.id === "vscode") return withHookGate(checks, vscodeSettingsGate(env, ctx.home, ctx.cwd ?? process.cwd()));
   // D-NI-ZCODE-GATE-1: one key zcode's schema rejects makes it drop the whole config.json, hooks included.
   return row.id === "zcode" ? withHookGate(checks, zcodeConfigGate(ctx.home)) : checks;
 }
@@ -1982,7 +1983,7 @@ function dropStale(file: string, seen: string): void {
   let now: string | undefined;
   try { now = readFileSync(aside, "utf8"); } catch { /* read as not the same */ }
   if (now !== seen) {
-    try { linkSync(aside, file); } catch { if (!existsSync(file)) renameWithRetry(aside, file); } // no hard links: a rename
+    try { copyFileSync(aside, file, fsConstants.COPYFILE_EXCL); } catch { /* a new lock took the name: keep it */ }
   }
   rmSync(aside, { force: true });
 }
@@ -2039,9 +2040,14 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     if (current !== undefined && !opts.dryRun) run.rollback(current, ctx.env);
     if (!opts.dryRun) dropLock(root, runId);
   };
+  if (opts.signal?.aborted) {
+    if (!opts.dryRun) dropLock(root, runId);
+    return { exitCode: 1, agents: [], error: "setup aborted before the first agent" };
+  }
   opts.signal?.addEventListener("abort", onAbort, { once: true });
   try {
     for (const id of ids) {
+      if (opts.signal?.aborted) break; // the abort handler rolled back the current agent; no later agent may write
       const row = reg.find((r) => r.id === id);
       if (!row) { agents.push({ id, status: "FAIL", reason: `unknown agent ${id}`, v1: [], changes: [], checks: [] }); continue; }
       current = id;
@@ -2316,8 +2322,9 @@ export function runRemove(opts: { home: string; env?: SetupContext["env"] }): { 
       .sort().reverse();
     for (const dir of runs) {
       const m = JSON.parse(readFileSync(path.join(dir, MANIFEST), "utf8")) as Manifest;
-      undo(dir, m.entries, env, kept);
+      const left = undo(dir, m.entries, env, kept);
       restored += m.entries.length;
+      if (left.length) return { exitCode: 1, restored, kept, error: `to finish --remove, run: ${left.join("; ")}` };
       renameWithRetry(path.join(dir, MANIFEST), path.join(dir, MANIFEST_DONE));
     }
   } finally { dropLock(root, "remove"); }

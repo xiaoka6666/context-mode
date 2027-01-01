@@ -17,18 +17,22 @@ import * as opencode from "./opencode.ts";
 import * as openclaw from "./openclaw.ts";
 
 const CLAUDE_EVENTS = { SessionStart: "SessionStart", UserPromptSubmit: "UserPromptSubmit", PreToolUse: "PreToolUse", PostToolUse: "PostToolUse" };
+// pi and omp run the same in-process extension API (ADR-0026), so their call-site event names are one constant.
+const PI_EVENTS = { SessionStart: "session_start", UserPromptSubmit: "input", PreToolUse: "tool_call", PostToolUse: "tool_result" };
+// opencode and openclaw are in-process plugin entries with the same call-site event names.
+const OPENCODE_EVENTS = { SessionStart: "context", UserPromptSubmit: "prompt", PreToolUse: "execute.before", PostToolUse: "execute.after", PreCompact: "compaction", Usage: "step-finish" };
 const CLAUDE_TOOLS = { shell: ["Bash"], read: ["Read"], grep: ["Grep"], webfetch: ["WebFetch"], edit: ["Write", "Edit", "NotebookEdit"] };
 // D-CC-PWSH-1 (#1212): Claude Code also has a PowerShell tool on Windows; zcode keeps the Bash-only Claude names.
 const CLAUDE_CODE_TOOLS = { ...CLAUDE_TOOLS, shell: [...claudeCode.SHELL_TOOL_NAMES] };
 
 // In-process rows add one helper each for their plugin entry (DEVIATIONS D-M5-A1-1): Pi turns an encoded deny into
 // its tool_call {block, reason} return; OpenCode maps a native tool name to the canonical name decide() uses.
-type Row = AdapterRow & {
+export type Row = AdapterRow & {
   checkPermission?: (out: HookOutput) => { block: true; reason: string } | undefined;
   toCanonicalTool?: (name: string) => string;
 };
 
-export const ADAPTERS: readonly AdapterRow[] = Object.freeze([
+export const ADAPTERS: readonly Row[] = Object.freeze([
   {
     id: "claude-code", installMode: "marketplace", projectSource: "env:CLAUDE_PROJECT_DIR", toolNamePrefix: claudeCode.TOOL_NAME_PREFIX,
     nativeTools: CLAUDE_CODE_TOOLS, execReadOnlyHint: false, eventMap: CLAUDE_EVENTS,
@@ -84,7 +88,7 @@ export const ADAPTERS: readonly AdapterRow[] = Object.freeze([
   {
     id: "kiro", installMode: "mcp-entry", projectSource: "arg:--agent+cwd", toolNamePrefix: kiro.TOOL_NAME_PREFIX,
     nativeTools: { shell: [...kiro.SHELL_TOOL_NAMES] }, execReadOnlyHint: false, // D-HF-KIRO-SHELL-1, D-N7-KIRO-1
-    eventMap: { SessionStart: "SessionStart", UserPromptSubmit: "UserPromptSubmit", PreToolUse: "PreToolUse", PostToolUse: "PostToolUse" },
+    eventMap: CLAUDE_EVENTS,
     compactDelivery: "none", compactSummary: "none", hookTimeoutMs: HOOK_TIMEOUT_MS, denyChannel: "hint-only",
     hookChannel: { kind: "home-file", path: ".kiro/hooks/context-mode.json" }, skillChannel: { kind: "home-dir", path: ".kiro/skills" }, // ADR-0020
     decode: kiro.decode, encode: kiro.encode,
@@ -100,7 +104,7 @@ export const ADAPTERS: readonly AdapterRow[] = Object.freeze([
   {
     id: "pi", installMode: "in-process", projectSource: "pi:ctx.cwd", toolNamePrefix: pi.TOOL_NAME_PREFIX,
     nativeTools: { shell: ["bash", "powershell"], read: ["read"] }, execReadOnlyHint: false, // D-R38-PI-PWSH-1: Pi on Windows names its shell tool "powershell"
-    eventMap: { SessionStart: "session_start", UserPromptSubmit: "input", PreToolUse: "tool_call", PostToolUse: "tool_result" },
+    eventMap: PI_EVENTS,
     compactDelivery: "pi-flag", compactSummary: "none", hookTimeoutMs: IN_PROCESS_TIMEOUT_MS, denyChannel: "deny-reason",
     hookChannel: { kind: "in-process", path: "pi/index.js" }, skillChannel: { kind: "package", path: "pi/skills" }, // ADR-0020
     decode: pi.decode, encode: pi.encode, checkPermission: pi.checkPermission,
@@ -109,7 +113,7 @@ export const ADAPTERS: readonly AdapterRow[] = Object.freeze([
     id: "opencode", installMode: "in-process", projectSource: "spawn-cwd", toolNamePrefix: opencode.TOOL_NAME_PREFIX,
     nativeTools: { shell: [opencode.SHELL_TOOL_NAME], read: [opencode.READ_TOOL_NAME] }, execReadOnlyHint: false, // D-HF-OPENCODE-SHELL-1, D-R44-OC-READ-1
     // Usage: step-finish cost row (DEVIATIONS D-M5-arch-2).
-    eventMap: { SessionStart: "context", UserPromptSubmit: "prompt", PreToolUse: "execute.before", PostToolUse: "execute.after", PreCompact: "compaction", Usage: "step-finish" },
+    eventMap: OPENCODE_EVENTS,
     compactDelivery: "opencode-cache", compactSummary: "none", hookTimeoutMs: IN_PROCESS_TIMEOUT_MS, denyChannel: "deny-reason",
     hookChannel: { kind: "in-process", path: "opencode/plugin.js" }, skillChannel: { kind: "home-dir", path: ".config/opencode/skills" }, // ADR-0020
     decode: opencode.decode, encode: opencode.encode, toCanonicalTool: opencode.toCanonicalTool,
@@ -119,7 +123,7 @@ export const ADAPTERS: readonly AdapterRow[] = Object.freeze([
     // permission check; tool names stay bare. Only the entry path and the skills folder are its own.
     id: "omp", installMode: "in-process", projectSource: "pi:ctx.cwd", toolNamePrefix: pi.TOOL_NAME_PREFIX,
     nativeTools: { shell: ["bash", "powershell"], read: ["read"] }, execReadOnlyHint: false,
-    eventMap: { SessionStart: "session_start", UserPromptSubmit: "input", PreToolUse: "tool_call", PostToolUse: "tool_result" },
+    eventMap: PI_EVENTS,
     compactDelivery: "pi-flag", compactSummary: "none", hookTimeoutMs: IN_PROCESS_TIMEOUT_MS, denyChannel: "deny-reason",
     hookChannel: { kind: "in-process", path: "omp/index.js" }, skillChannel: { kind: "package", path: "skills" }, // D-OMP-SKILLS-1
     decode: pi.decodeOmp, encode: pi.encode, checkPermission: pi.checkPermission, // D-OMP-FIRE-1: agent omp in rows
@@ -132,14 +136,14 @@ export const ADAPTERS: readonly AdapterRow[] = Object.freeze([
       shell: [openclaw.EXEC_TOOL_NAME], read: [openclaw.READ_TOOL_NAME], webfetch: [openclaw.WEBFETCH_TOOL_NAME],
       edit: [...openclaw.EDIT_TOOL_NAMES],
     }, execReadOnlyHint: false,
-    eventMap: { SessionStart: "context", UserPromptSubmit: "prompt", PreToolUse: "execute.before", PostToolUse: "execute.after", PreCompact: "compaction", Usage: "step-finish" },
+    eventMap: OPENCODE_EVENTS,
     compactDelivery: "pending-flag", compactSummary: "none", hookTimeoutMs: IN_PROCESS_TIMEOUT_MS, denyChannel: "deny-reason",
     hookChannel: { kind: "in-process", path: "openclaw/plugin.js" }, skillChannel: { kind: "package", path: "skills" },
     decode: openclaw.decode, encode: openclaw.encode, toCanonicalTool: openclaw.toCanonicalTool,
   },
 ] satisfies Row[]);
 
-const BY_ID = new Map<AgentId, AdapterRow>(ADAPTERS.map((r) => [r.id, r]));
+const BY_ID = new Map<AgentId, Row>(ADAPTERS.map((r) => [r.id, r]));
 
 // D-M7-RR-1 (DECISIONS-r10): rows whose encode writes a PostToolUse replace (claude-code updatedToolOutput,
 // pi tool_result rewrite). On these rows the main agent gets "run, then replace" and no Bash size-guess deny;
@@ -174,6 +178,8 @@ export function hasRecall(row: AdapterRow): boolean {
 }
 
 // impl/10 §1.2: AGENT_IDS (contracts) is exhaustive, every AgentId has exactly one row.
-export function getAdapter(id: AgentId): AdapterRow {
-  return BY_ID.get(id) as AdapterRow;
+export function getAdapter(id: AgentId): Row {
+  const row = BY_ID.get(id);
+  if (row === undefined) throw new Error(`unknown agent id: ${String(id)}`);
+  return row;
 }

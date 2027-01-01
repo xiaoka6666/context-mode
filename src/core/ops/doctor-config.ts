@@ -52,9 +52,13 @@ function readParsed(agent: AgentId, file: string): { value: unknown; text: strin
 
 /** The matcher text the row composes: same rule as build/manifests.ts buildMatcher (D-M5-arch-3). Never compiled here. */
 export function composeMatcher(row: AdapterRow, event?: string): string {
-  let prefix = "";
-  for (const ch of row.toolNamePrefix) prefix += REGEX_SPECIAL_CHARS.includes(ch) ? REGEX_ESCAPE + ch : ch;
-  const names = Object.values(row.nativeTools).flat();
+  const escape = (text: string): string => {
+    let out = "";
+    for (const ch of text) out += REGEX_SPECIAL_CHARS.includes(ch) ? REGEX_ESCAPE + ch : ch;
+    return out;
+  };
+  const prefix = escape(row.toolNamePrefix);
+  const names = Object.values(row.nativeTools).flat().map(escape);
   const alts = [...names, prefix + OWN_TOOL_PREFIX + MATCHER_ANY];
   if (event === POST_TOOL_USE && hasReplace(row)) alts.push(MCP_ANY_MATCH); // D-M2-MCP-1
   return MATCHER_OPEN + alts.join(MATCHER_ALT) + MATCHER_CLOSE;
@@ -84,7 +88,7 @@ function isOwnCommand(command: unknown, agent: AgentId, args?: unknown): command
   // D-1555-EXEC-FORM-1 (#1555): exec form, "command": "<node>" + "args": ["<dir>/hook.mjs", "--agent", "<id>"]; Claude Code
   // spawns it with no shell. The one-string form is rebuilt with both parts quoted (as setup writes it), so a space in a
   // path splits nothing.
-  if (Array.isArray(args)) {
+  if (Array.isArray(args) && args.length > 0) {
     if (args.length !== 3 || !args.every((a) => typeof a === "string") || args[1] !== AGENT_ARG || args[2] !== agent) return false;
     return isOwnCommand(SHELL_QUOTE + command + SHELL_QUOTE + HOOK_COMMAND_SEP + SHELL_QUOTE + args[0] + SHELL_QUOTE + HOOK_COMMAND_SEP + AGENT_ARG + HOOK_COMMAND_SEP + agent, agent);
   }
@@ -167,7 +171,7 @@ function codexNativeDir(env: NodeJS.ProcessEnv, home: string): string | null {
   for (const market of readdirSync(cache)) {
     const plugin = join(cache, market, SERVER_KEY);
     if (!existsSync(plugin)) continue;
-    for (const version of readdirSync(plugin).sort()) {
+    for (const version of readdirSync(plugin).sort((a, b) => compareVersions(a, b) ?? (a < b ? -1 : a > b ? 1 : 0))) {
       const dir = join(plugin, version, CODEX_PLUGIN_SUBDIR);
       if (existsSync(join(dir, CODEX_PLUGIN_MCP_FILE))) found.push(dir);
     }
@@ -378,7 +382,7 @@ function opencodeJsoncHidesPlugin(dir: string, cacheDir: string, seen: Map<strin
   const bareV1 = opencodeBareLoadsV1(cacheDir);
   const lists = (v: Record<string, unknown>, key: string): boolean => list(v[key]).some((e) => isOwnOpencodeEntry(e, key, own, bareV1));
   if (lists(top, OPENCODE_PLUGIN_KEY) || lists(top, OPENCODE_PLUGINS_KEY)) return undefined;
-  return lists(base, OPENCODE_PLUGIN_KEY) ? D3_OPENCODE_JSONC_DETAIL(jsonc, json) : undefined;
+  return lists(base, OPENCODE_PLUGIN_KEY) || lists(base, OPENCODE_PLUGINS_KEY) ? D3_OPENCODE_JSONC_DETAIL(jsonc, json) : undefined;
 }
 
 function mcpWrong(row: AdapterRow, home: string, env: NodeJS.ProcessEnv, worktree: string, seen?: Map<string, unknown>, native = nativeDirOf(row, env, home)): boolean {
@@ -406,7 +410,10 @@ function mcpWrong(row: AdapterRow, home: string, env: NodeJS.ProcessEnv, worktre
 /** The host file that holds our hook entries (impl/10 §1.5); throws when the plugin root is unknown. */
 function hookFile(row: AdapterRow, spec: NonNullable<(typeof HOOK_HOST_FILE)[AgentId]>, home: string, env: NodeJS.ProcessEnv, worktree: string, native = nativeDirOf(row, env, home)): string {
   // #1624 D-1624-LINKED-EXT-1: a linked extension's hook file is in the link source, where the host loads it.
-  const root = spec.root === "plugin" ? loadedPluginRoot(row, env, worktree) : spec.root === "home" ? home : worktree;
+  let root: string;
+  if (spec.root === "plugin") root = loadedPluginRoot(row, env, worktree);
+  else if (spec.root === "home") root = home;
+  else root = worktree;
   const file = native !== null ? join(native, CODEX_PLUGIN_HOOKS_FILE) // D-C166-NATIVE-CWD-1, #1664: the plugin's own hook file
       : row.id === "codex" ? join(codexDirOf(env, home), HOOKS_JSON_FILE) // D-N6-CODEX-HOME-2
       : row.id === "copilot-cli" ? join(copilotDirOf(env, home), ...spec.file.slice(1)) // D-WIN-COPILOT-HOME-1: file = [".copilot", ...]
@@ -462,7 +469,7 @@ export function checkHostConfig(row: AdapterRow, env: NodeJS.ProcessEnv, worktre
   const seen = new Map<string, unknown>();
   if (row.id === "opencode") {
     const hidden = opencodeJsoncHidesPlugin(opencodeDirOf(env, home), opencodeCacheDirOf(env, home), seen);
-    if (hidden !== undefined) return fail("D3", D3_DETAIL([PART_HOOKS]) + D4_REASON_JOIN + hidden, D3_NO_SETUP_FIX(row.id));
+    if (hidden !== undefined) return fail("D3", D3_DETAIL([PART_MCP]) + D4_REASON_JOIN + hidden, D3_NO_SETUP_FIX(row.id));
   }
   const partsOf = (native: string | null): D3Part[] => [...(mcpWrong(row, home, env, worktree, seen, native) ? [PART_MCP] : []), ...hookParts(row, home, env, worktree, native)];
   // #1664: on Copilot CLI the setup route's files come first, at their old cost; only when they are not right is the
@@ -521,8 +528,8 @@ function ompMarketPath(dir: string): string | undefined {
 /** The extension files OMP loads for our package: omp.extensions of <dir>/node_modules/context-mode/package.json. */
 function ompExtensionFiles(dir: string): string[] {
   const root = join(dir, "node_modules", SERVER_KEY);
-  const list = (readJson(join(root, PI_PACKAGE_JSON_FILE))?.[OMP_EXTENSIONS_KEY] as { extensions?: unknown } | undefined)?.extensions;
-  return Array.isArray(list) ? list.filter((x): x is string => typeof x === "string").map((x) => resolve(root, x)) : [];
+  const extensions = (readJson(join(root, PI_PACKAGE_JSON_FILE))?.[OMP_EXTENSIONS_KEY] as { extensions?: unknown } | undefined)?.extensions;
+  return Array.isArray(extensions) ? extensions.filter((x): x is string => typeof x === "string").map((x) => resolve(root, x)) : [];
 }
 function checkOmpInstall(env: NodeJS.ProcessEnv, home: string): DoctorRow {
   const dir = ompPluginsDirOf(env, home);
@@ -659,7 +666,7 @@ export function configPaths(row: AdapterRow, env: NodeJS.ProcessEnv, worktree: s
       out.push({ label: "hook entries", path: err instanceof Error ? err.message : String(err) });
     }
   }
-  if (spec !== null && spec.root === "plugin" || row.installMode === "marketplace" || row.installMode === "plugin") {
+  if ((spec !== null && spec.root === "plugin") || row.installMode === "marketplace" || row.installMode === "plugin") {
     try {
       out.push({ label: "plugin root", path: loadedPluginRoot(row, env, worktree) });
     } catch (err) {

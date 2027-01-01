@@ -432,6 +432,28 @@ createInterface({ input: process.stdin }).on("line", (l) => {
       assert.equal(c.warn, true);
       assert.match(c.detail, /copilot did not report hook state/);
     });
+
+    // D-1664-COPILOT-MARKET-DOCTOR-1: `copilot plugin install` keeps the plugin in its own copy and writes no setup entry.
+    test("a Copilot Marketplace install: doctor passes and names the copy; disabled, or with every hook off, it fails (#1664)", async (t) => {
+      const s = sandbox(t);
+      const dir = path.join(s.home, ".copilot", "installed-plugins", "context-mode", "context-mode");
+      mkdirSync(path.join(s.home, ".copilot"), { mode: 0o700 }); // as Copilot makes it
+      mkdirSync(path.dirname(dir), { recursive: true });
+      cpSync(s.pkgDir, dir, { recursive: true });
+      const record = (enabled) => writeFileSync(path.join(s.home, ".copilot", "config.json"), "// managed by Copilot\n" + JSON.stringify({ installedPlugins: [{ name: "context-mode", marketplace: "context-mode", cache_path: dir, enabled }] }));
+      record(true);
+      const d = await runDoctor(opts(s));
+      assert.equal(d.exitCode, 0, why(d));
+      assert.deepEqual(d.agents[0].checks.map((c) => [c.name, c.ok]), [["hook-registered", true]]);
+      assert.ok(d.agents[0].checks[0].detail.includes(dir), d.agents[0].checks[0].detail);
+      writeFileSync(s.settings, JSON.stringify({ disableAllHooks: true }));
+      const off = await runDoctor(opts(s));
+      assert.ok(off.exitCode === 1 && off.agents[0].reason.includes("disableAllHooks"), why(off));
+      rmSync(s.settings);
+      record(false);
+      const gone = await runDoctor(opts(s));
+      assert.ok(gone.exitCode === 1 && gone.agents[0].reason.startsWith("not set up"), why(gone));
+    });
   });
 
   describe("ADR-0020 Claude Code hooks run", { concurrency: 1 }, () => {
@@ -912,6 +934,29 @@ createInterface({ input: process.stdin }).on("line", (l) => {
       mkdirSync(other, { recursive: true });
       return other;
     };
+
+    // #1672 D-1672-OC-PROJECT-ENTRY-1: OpenCode merges <project>/opencode.json(c), so a native entry there loads the hooks and
+    // the tools in that project (ctx_doctor D3 reads it). Terminal doctor said "not set up" and named a second install.
+    test("a native entry in the project's opencode.json: doctor there passes and says it is this project only, in another project it is not set up (#1672)", SKIP_SH_OC, async (t) => {
+      const s = sandbox(t);
+      fakeOpencode(s, "opencode v2.7.0");
+      put(s, {});
+      const proj = inProject(s);
+      for (const name of ["opencode.json", "opencode.jsonc"]) {
+        const file = path.join(proj, name);
+        writeFileSync(file, '{\n  // ours\n  "plugins": ["other", "context-mode"]\n}\n');
+        const d = await runDoctor({ ...opts(s), cwd: proj });
+        assert.equal(d.agents[0].status, "PASS", JSON.stringify(d.agents[0]));
+        assert.deepEqual([d.exitCode, d.agents[0].reason, d.agents[0].checks.map((c) => [c.name, c.ok, c.warn])], [0, undefined, [["hook-registered", true, true]]]);
+        assert.ok(d.agents[0].checks[0].detail.includes(file) && d.agents[0].checks[0].detail.includes("this project only"), d.agents[0].checks[0].detail);
+        rmSync(file);
+      }
+      writeFileSync(path.join(proj, "opencode.json"), '{"plugins":["other"]}');
+      assert.equal((await runDoctor({ ...opts(s), cwd: proj })).agents[0].status, "FAIL", "another plugin is not ours");
+      writeFileSync(path.join(proj, "opencode.json"), '{"plugins":["context-mode"]}');
+      const other = await runDoctor({ ...opts(s), cwd: otherProject(s) });
+      assert.ok(other.agents[0].status === "FAIL" && other.agents[0].reason.startsWith("not set up"), JSON.stringify(other.agents[0]));
+    });
 
     test("a project .opencode/plugins file of ours: setup there keeps the global path entry, doctor in another project passes (#1349)", SKIP_SH_OC, async (t) => {
       const s = sandbox(t);

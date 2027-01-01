@@ -276,7 +276,7 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
 
   // #1612 D-1612-BG-TIMEOUT-1: a background run got no lifecycle after the handoff, so timeoutMs bounded only the
   // launcher's start. An explicit timeoutMs now bounds the background tree (the group the reply's pid leads); without
-  // it the tree runs until it ends, as before (background is the way past EXEC_TIMEOUT_MS: the TIMEOUT fix line).
+  // it the tree runs until it ends, as before (a dev server has no bound).
   test("[#1612] D-1612-BG-TIMEOUT-1: background with timeoutMs ends its tree at the bound; without timeoutMs it keeps running", async () => {
     if (process.platform === "win32") return;
     const root = mkdtempSync(join(tmpdir(), "cm-bg1612-"));
@@ -302,6 +302,35 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
       assert.equal(live(freePid), true, "a background run without timeoutMs keeps running");
     } finally {
       for (const p of pids) { try { process.kill(-p, "SIGKILL"); } catch {} try { process.kill(p, "SIGKILL"); } catch {} }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1669 D-1669-EXEC-CEILING-1: EXEC_TIMEOUT_MS is the default, not the most a caller may ask for. The ceiling is the
+  // longest delay a Node timer takes: one more ms and setTimeout fires after 1 ms, so the schema still refuses it.
+  test("[#1669] D-1669-EXEC-CEILING-1: timeoutMs past EXEC_TIMEOUT_MS runs and returns the output, awaited; the timer limit is the ceiling", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1669-"));
+    const NODE_TIMER_MAX = 2 ** 31 - 1;
+    const run = (timeoutMs) => ctxExecute.handler({ language: "javascript", code: "setTimeout(() => console.log('LONG'), 300)", timeoutMs }, ctxFor(root));
+    try {
+      for (const ms of [C.EXEC_TIMEOUT_MS + 1, NODE_TIMER_MAX]) {
+        const out = await run(ms);
+        assert.equal(out.isError, false, out.text);
+        assert.equal(out.text, "LONG\n");
+      }
+      assert.equal((await run(NODE_TIMER_MAX + 1)).isError, true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // ctx_batch has no timeoutMs and no background field, so the shared line names the tool that has them.
+  test("[#1669] D-1669-EXEC-CEILING-1: a ctx_batch timeout names ctx_execute, whose timeoutMs can be larger", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1669b-"));
+    try {
+      const out = await runBatch({ commands: ["sleep 5"], queries: ["x"] }, ctxFor(root), 500, C.RETENTION_SIZE_CAP_BYTES);
+      assert.ok(out.text.includes("Timed out after 500 ms. Fix: pass ctx_execute a larger timeoutMs"), out.text);
+    } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -398,6 +427,39 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
     }
   });
 
+  // #1650: stderr of a command that exits 0 was dropped with no line and no way to fetch it.
+  test("[#1650] D-1650-STDERR-OK-1: stderr at exit 0 comes back when short, else one line names its size and the read; no stderr, no change", async () => {
+    if (process.platform === "win32") return;
+    const root = tmpRoot("err0");
+    try {
+      const run = (code, extra = {}) => ctxExecute.handler({ language: "shell", code, ...extra }, ctxFor(root));
+      const short = await run("echo built; echo 'WARN quaggawarn deprecated' >&2");
+      assert.deepEqual([short.isError, short.text], [false, "built\nstderr: WARN quaggawarn deprecated"]);
+      const cut = await run("printf built; echo 'WARN no newline before' >&2");
+      assert.equal(cut.text, "built\nstderr: WARN no newline before");
+      assert.equal((await run("echo only-err >&2")).text, "exit 0 \u00b7 0 B\nstderr: only-err");
+      const long = await run("echo built; for i in $(seq 1 40); do echo \"WARN $i zebrawarn\" >&2; done");
+      const m = long.text.match(/^built\nstderr, (\d+) B: ctx_search\(\{queries:\[""\], source:"(s\w+)"\}\)$/);
+      assert.ok(m, long.text);
+      const read = await ctxSearch.handler({ queries: [""], source: m[2] }, ctxFor(root));
+      assert.ok(read.text.includes("WARN 1 zebrawarn") && read.text.includes("WARN 40 zebrawarn"), read.text.slice(0, 300));
+      // Over the reply cap: the preview, its pointer and the stderr line fit together.
+      const big = await run("seq 1 20000; for i in $(seq 1 40); do echo \"WARN $i\" >&2; done");
+      assert.ok(big.text.startsWith("exit 0 \u00b7 ") && big.text.includes("\nstderr, ") && Buffer.byteLength(big.text) <= C.OUTPUT_CAP, big.text.slice(-300));
+      const broken = ctxFor(root);
+      writeFileSync(join(root, "not-a-dir"), "x");
+      broken.project = { ...broken.project, projectDir: join(root, "not-a-dir"), dbPath: join(root, "not-a-dir", "context.db") };
+      const kept = await ctxExecute.handler({ language: "shell", code: "echo built; seq 1 90 >&2" }, broken);
+      assert.ok(!kept.isError && kept.text.startsWith("built\nstderr, 261 B: not stored. "), kept.text);
+      // Unchanged replies: no stderr, blank stderr, and a failing command.
+      assert.equal((await run("echo built")).text, "built\n");
+      assert.equal((await run("echo built; echo >&2")).text, "built\n");
+      assert.equal((await run("echo out; echo bad >&2; exit 3")).text, "exit 3 \u00b7 8 B\nout\nbad\n");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("[M2] GP4/project-cwd-temp-dir-cleanup: runs in the project cwd, temp dir gone afterward", async () => {
     const root = tmpRoot("cwd");
     try {
@@ -445,7 +507,7 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
     if (process.platform === "win32") return;
     const parsed = ctxExecuteSchema.parse({ language: "shell", code: "true" });
     assert.equal(parsed.timeoutMs, undefined); // no zod .default(): the only server timer is EXEC_TIMEOUT_MS
-    assert.equal(ctxExecuteSchema.safeParse({ language: "shell", code: "true", timeoutMs: C.EXEC_TIMEOUT_MS + 1 }).success, false);
+    assert.equal(ctxExecuteSchema.safeParse({ language: "shell", code: "true", timeoutMs: C.EXEC_TIMEOUT_MAX_MS + 1 }).success, false); // D-1669-EXEC-CEILING-1
     const root = tmpRoot("nodef");
     try {
       const out = await ctxExecute.handler({ language: "shell", code: "sleep 3; echo done-xyz" }, ctxFor(root));
@@ -567,6 +629,27 @@ describe("PRD-v2 section 9: ctx_batch", { concurrency: CONC }, () => {
       const out = await ctxBatch.handler({ commands: ["echo alpha", "echo beta"], queries: ["alpha"] }, ctxFor(root));
       assert.equal(out.isError, false);
       assert.ok(out.text.includes("alpha"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("[#1650] D-1650-STDERR-OK-1: ctxBatch searches the stderr of a command that exits 0, and says when it was not shown", async () => {
+    if (process.platform === "win32") return;
+    const root = tmpRoot("berr0");
+    try {
+      const run = (commands, queries) => ctxBatch.handler({ commands, queries }, ctxFor(root));
+      const hit = await run(["echo built; echo 'WARN quaggawarn deprecated' >&2"], ["quaggawarn"]);
+      assert.ok(hit.text.includes("WARN quaggawarn deprecated") && !hit.text.includes("No hits."), hit.text);
+      assert.ok(hit.text.includes("stderr: WARN quagga"), hit.text);
+      const short = await run(["printf 'built-%s\\n' abc; echo 'WARN other' >&2"], ["built-abc"]);
+      assert.ok(short.text.startsWith("## built-abc\nbuilt-abc\n") && short.text.endsWith("\nstderr: WARN other"), short.text);
+      const long = await run(["printf 'built-%s\\n' abc; for i in $(seq 1 90); do echo \"WARN $i\" >&2; done"], ["built-abc"]);
+      const m = long.text.match(/\nmore, stderr too: ctx_search\(\{queries:\[\.\.\.\], source:"(ctx_batch:[\d:]+)"\}\)$/);
+      assert.ok(m, long.text);
+      const read = await ctxSearch.handler({ queries: [""], source: m[1] }, ctxFor(root));
+      assert.ok(read.text.includes("built-abc") && read.text.includes("WARN 90"), read.text.slice(0, 300));
+      assert.equal((await run(["echo plain-abc"], ["plain-abc"])).text, "## plain-abc\nplain-abc");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

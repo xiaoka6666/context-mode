@@ -51,7 +51,7 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
     test("constants carry the impl/00 §3.2 values", () => {
       const want = {
         SERVER_KEY: "context-mode", OUTPUT_CAP: 16384, STATE_BUDGET: 2048, RESUME_CAP: 2048, REPORT_CAP: 4096,
-        POINTER_MIN: 640, MAX_CANDIDATES: 85, DECAY_HALF_LIFE_TURNS: 4, EXEC_TIMEOUT_MS: 600000, KILL_GRACE_MS: 1000,
+        POINTER_MIN: 640, MAX_CANDIDATES: 85, DECAY_HALF_LIFE_TURNS: 4, EXEC_TIMEOUT_MS: 600000, EXEC_TIMEOUT_MAX_MS: 2147483647, KILL_GRACE_MS: 1000,
         DB_TIMEOUT_MS: 5000, INDEX_WRITE_CHUNK: 1048576, INSTRUCTIONS_CAP: 2048, DESCRIPTION_CAP: 1024, SURFACE_CAP: 8000,
         HOOK_P95_MS: 40, HOOK_CPU_OVER_NODE_MS: 20, HOOK_COMBINED_P95_MS: 60, READ_MAX_LINES: 200,
         SYNC_INDEX_MAX_BYTES: 65536, RATIO_SECTION_DECAY: 0.7, MAX_CANDIDATES_TOTAL: 340, SEARCH_PAGE_SIZE: 20,
@@ -103,7 +103,7 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       NO_GIT_BASH: {}, FETCH_FAILED: { code: "ENOTFOUND" }, SSRF: { host: "127.0.0.1" }, OUTSIDE_ROOT: { p: "/etc/passwd", root: "/repo" },
       INVALID_ARGS: { field: "offset", action: "drop offset with sort:\"timeline\"" }, ONE_OF_INPUT: { names: "code, file" },
       SPAWN_FAILED: { detail: "ENOENT" }, KILLED_BY_SIGNAL: { sig: "SIGKILL" },
-      DB_CORRUPT: {}, SCHEMA_STALE: { found: 2, want: 1 }, STORE_MIGRATING: { found: 2, want: 12 }, NO_GIT_DIR: { path: "/repo" }, NO_HOME: { name: "HOME" },
+      DB_CORRUPT: {}, SCHEMA_STALE: { found: 1, want: 2 }, STORE_MIGRATING: { found: 2, want: 12 }, NO_GIT_DIR: { path: "/repo" }, NO_HOME: { name: "HOME" },
       // tools-ops additions (impl/07 A-T2)
       PLUGIN_ROOT_MISSING: { agent: "pi", path: "/home/u/.context-mode/plugins/pi/current" }, BUNDLE_HASH_MISMATCH: {},
       CONFIG_PARSE_FAILED: { agent: "codex", path: "/home/u/.codex/config.toml", format: "toml" },
@@ -114,7 +114,7 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       DB_GONE: "context.db is gone and its WAL file is still in place. Fix: run ctx_doctor once; it keeps the WAL file in a dated folder and starts a new index.",
       NO_PROJECT: "Project source spawn-cwd is missing. Fix: run ctx_doctor.",
       UNKNOWN_FIELD: 'Unknown field "query". Fix: use "queries".',
-      TIMEOUT: "Timed out after 600000 ms. Fix: pass background: true.",
+      TIMEOUT: "Timed out after 600000 ms. Fix: pass ctx_execute a larger timeoutMs, or background: true if you need no output.",
       OUTPUT_TOO_LARGE: "Output passed 536870888 bytes, more than one call can index; the command was stopped. Fix: write the output to a file and read it in parts.", // #1611
       NO_RUNTIME: "No python runtime on PATH. Fix: install it or pick another language.",
       NO_GIT_BASH: "Git Bash not found. Fix: install Git for Windows.",
@@ -127,7 +127,7 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       KILLED_BY_SIGNAL: "Killed by signal SIGKILL: the process started and the signal ended it. Fix: check what sent SIGKILL (the command itself, a memory limit or a timeout tool); the command and PATH are fine.", // #1605
       // store additions (DEVIATIONS D-M1-2)
       DB_CORRUPT: "context.db failed integrity_check. Fix: run ctx_doctor.",
-      SCHEMA_STALE: "context.db schema is version 2, expected 1. Fix: run ctx_doctor.",
+      SCHEMA_STALE: "context.db schema is version 1, expected 2. Fix: run ctx_doctor.", // #1671: a newer store has its own line
       STORE_MIGRATING: "context.db moves from schema version 2 to 12 after this reply. Fix: call the tool again in a moment.", // #1597
       NO_GIT_DIR: "No git repository at /repo. Fix: run context-mode inside a git repository.",
       NO_HOME: "Env var HOME is not set. Fix: set HOME to your home directory.",
@@ -159,9 +159,16 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       }
     });
 
-    test("SCHEMA_STALE formats found (want + 1) and want (SCHEMA_VERSION)", () => {
-      const found = C.SCHEMA_VERSION + 1;
+    test("SCHEMA_STALE formats found (want - 1) and want (SCHEMA_VERSION)", () => {
+      const found = C.SCHEMA_VERSION - 1;
       assert.equal(formatError("SCHEMA_STALE", { found, want: C.SCHEMA_VERSION }), `context.db schema is version ${found}, expected ${C.SCHEMA_VERSION}. Fix: run ctx_doctor.`);
+    });
+
+    // #1671 D-1671-NEWER-STORE-1: found above want is a store a newer context-mode wrote; ctx_doctor cannot change it.
+    test("[#1671] SCHEMA_STALE on a newer store names the update of this copy; an older store keeps run ctx_doctor", () => {
+      assert.equal(formatError("SCHEMA_STALE", { found: 11, want: 9 }), "context.db schema is version 11, newer than the 9 this context-mode reads; your data stays as it is. Fix: update this context-mode with its agent's own update command (ctx_doctor D1 names it), then restart the agent.");
+      assert.equal(new CtxError("SCHEMA_STALE", { found: 11, want: 9 }).code, "SCHEMA_STALE");
+      assert.equal(formatError("SCHEMA_STALE", { found: 8, want: 12 }), "context.db schema is version 8, expected 12. Fix: run ctx_doctor.");
     });
 
     test("every error code formats with its vars", () => {
@@ -182,7 +189,7 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       assert.ok(e instanceof Error);
       assert.equal(e.code, "TIMEOUT");
       assert.deepEqual(e.vars, { ms: 1000 });
-      assert.equal(e.message, "Timed out after 1000 ms. Fix: pass background: true.");
+      assert.equal(e.message, "Timed out after 1000 ms. Fix: pass ctx_execute a larger timeoutMs, or background: true if you need no output.");
       assert.equal(e.toLine(), e.message);
       const bare = new CtxError("DB_GONE");
       assert.deepEqual(bare.vars, {});

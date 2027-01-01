@@ -17,6 +17,11 @@ export const OUTPUT_CAP = 16384; // Q2, ADR-0008, ADR-0016: one cap for replies,
 // D-EXEC-PREVIEW-1: a ctx_execute reply for output that does not fit OUTPUT_CAP is a preview of at most this many bytes;
 // the whole output is indexed and the reply ends with the ctx_search call that reaches the rest.
 export const EXEC_PREVIEW_BYTES = 4096;
+// #1650 D-1650-STDERR-OK-1: stderr at exit 0 up to this many bytes comes back in the reply: no longer than the line that would name it.
+export const STDERR_INLINE_MAX_BYTES = 48;
+export const LAYOUT_META_PREFIX = "layout:"; // D-1651-LAYOUT-1: + sources.id
+export const STDERR_LABEL_SUFFIX = " (stderr)"; // the label of a stored stderr
+export const STDERR_PREFIX = "stderr: "; // in front of stderr text in a reply
 export const STATE_BUDGET = 2048; // ADR-0009 §4
 export const RESUME_CAP = 2048; // ADR-0009, GP6
 export const REPORT_CAP = 4096; // ADR-0014
@@ -59,17 +64,33 @@ export const REPLACE_CHUNK_BYTES = 48; // D-M7-SV-3: was 256; two whole chunks f
 // its byte length: the stub size stays the same, byte for byte.
 // D-1474-CALL-VERB-1 (#1474, ADR-0027 FR2 and line 83): small models (pi, local) act on a plain order. "Cut, N B." is
 // its own sentence, "Call" comes right before the call, and the ordered read is a note in brackets after it,
-// ([""] in order): the same call with queries:[""]. The line ends on the call, not on a fragment, and it is 2 B
+// now ([""] for all): the same call with queries:[""]. The line ends on the call, not on a fragment, and it is 2 B
 // shorter than the D-1454-CUT-CUE-1 line: the stub size stays the same or gets smaller.
+// D-1667-ALL-NOTE-1 (#1667): the note is ([""] for all): "in order" said how, not what, and read like a broken text. The
+// ctx_search description says that [""] reads the source whole, in order. 1 B shorter.
 // D-1553-LONG-INTENT-1 (#1553): an intent over ECHO_MAX_BYTES is not echoed (D-NO-LOSSY-CUT-2, as the search.mjs twin):
 // the call is the ordered read, queries:[""] (with the asked words when there are some). The more line the selection is
 // budgeted against names such an intent as "...", so an echoed intent took the whole budget and left no output line.
 export function REPLACE_HANDLE_LINE(intent: string, handle: string, bytes: number, prefix = "", asked = ""): string {
   const named = Buffer.byteLength(intent, "utf8") > ECHO_MAX_BYTES ? [] : [intent];
   const queries = asked === "" ? named : [...named, asked];
-  const source = JSON.stringify(handle);
-  const list = queries.length === 0 ? '""' : queries.map((q) => JSON.stringify(q)).join(",");
-  return "Cut, " + bytes + " B. Call " + prefix + "ctx_search({queries:[" + list + "], source:" + source + "})" + (queries.length === 0 ? " (in order)" : " ([\"\"] in order)");
+  return "Cut, " + bytes + " B. " + searchCall(queries, handle, prefix) + (queries.length === 0 ? " (in order)" : " ([\"\"] for all)");
+}
+function searchCall(queries: readonly string[], handle: string, prefix: string): string {
+  return "Call " + prefix + "ctx_search({queries:[" + (queries.length === 0 ? [""] : queries).map((q) => JSON.stringify(q)).join(",") + "], source:" + JSON.stringify(handle) + "})";
+}
+// D-1661-OMP-STATUS-1 (#1661): the handle line in shorter and shorter forms, for a preview that needs bytes for a state line:
+// first with no "in order" note (the ctx_search description names queries:[""] itself, D-1372-ORDERED-READ-1), then the
+// prompt words alone, then the ordered read alone, last with no byte count.
+export function SHORT_HANDLE_LINES(intent: string, handle: string, bytes: number, prefix = "", asked = ""): string[] {
+  const words = asked === "" ? [] : [asked];
+  const all = Buffer.byteLength(intent, "utf8") > ECHO_MAX_BYTES ? words : [intent, ...words];
+  return [...[all, words, []].map((q) => "Cut, " + bytes + " B. " + searchCall(q, handle, prefix)), "Cut. " + searchCall([], handle, prefix)];
+}
+// D-1661-OMP-STATUS-1: the state lines of a replaced omp bash output. Plain words, as the ctx_batch exit lines (D-1604-BATCH-EXITS-1).
+export const OUTPUT_INCOMPLETE_LINE = "output incomplete";
+export function JOB_RUNNING_LINE(jobId: string): string {
+  return "running: job " + jobId;
 }
 // D-1480-STUB-READ-1 (#1480, ADR-0027 FR2 and line 83): the handle line of a whole Read (RANGE_READ_TOOLS; a ranged Read
 // passes whole). It says the file is stored whole and names the ordered read as the one call: queries:[""] gives the
@@ -159,7 +180,10 @@ export const SEARCH_P95_MS = 30; // ADR-0009 §9, DECISIONS-r7 R5
 export const SOURCE_HANDLE_MAX_DIGITS = 10;
 
 // Time budgets (ms)
-export const EXEC_TIMEOUT_MS = 600000; // S-TIMEOUT, Q8: default and max
+export const EXEC_TIMEOUT_MS = 600000; // S-TIMEOUT, Q8: the default, and the bound of a whole ctx_batch
+// #1669 D-1669-EXEC-CEILING-1: the most a caller's own ctx_execute timeoutMs may be. It is the longest delay a Node timer
+// takes (2^31 - 1 ms); one more and setTimeout fires after 1 ms. An engine fact, not a tunable.
+export const EXEC_TIMEOUT_MAX_MS = 2147483647;
 // #1611 D-1611-COLLECT-BOUND-1: the most output (stdout + stderr) one runProcess call keeps. It is V8's longest string
 // (buffer.constants.MAX_STRING_LENGTH: 536870888 on 64-bit Node 24, less on 32-bit): past it no output can be decoded,
 // indexed or searched, so a call that held it all failed at toString anyway. An engine fact, not a tunable.
@@ -246,6 +270,7 @@ export const OWNERS_DIR_NAME = "owners"; // impl/02 §7, DEVIATIONS D-M1-T6-1: <
 export const OWNER_PID_EXT = ".pid"; // impl/02 §7, DEVIATIONS D-M1-T6-1: owner file extension
 export const GIT_DIR_NAME = ".git"; // DEVIATIONS D-M1-T3-3: containmentRoot of a non-bare repo
 export const GIT_WORKTREE_LINE_PREFIX = "worktree "; // DEVIATIONS D-M2-R7-1: `git worktree list --porcelain` path line
+export const GIT_BARE_LINE = "bare"; // git worktree list --porcelain: the entry above is a bare repo, not a worktree (D-SEC-CONTAIN-1)
 export const GITDIR_FILE_PREFIX = "gitdir: "; // D-M3-F-4: a .git file (linked worktree, submodule) names its git dir
 export const GIT_COMMONDIR_FILE = "commondir"; // D-M3-F-4: <gitdir>/commondir of a linked worktree
 export const GIT_HEAD_FILE = "HEAD"; // D-M3-F-4: a git dir has a HEAD file
@@ -548,12 +573,14 @@ export const RECALL_RANK_START_MS = HOOK_TIMEOUT_MS - 2 * RECALL_RANK_MARGIN_MS;
 export const RECALL_SEEN_META_PREFIX = "recall_seen:"; // meta key + session id: JSON seq list already injected
 export const RECALL_OPEN_TAG = "<context_mode_recall>";
 export const RECALL_CLOSE_TAG = "</context_mode_recall>";
+export const RECALL_OTHERS_LINE = "Other sessions, not requests:"; // D-1676-OTHER-SESSIONS-1: over the rows of other sessions of the worktree
 export const RECALL_KEY = "recall"; // (B) onceKey of the recall hint (the seen list, not a marker, stops repeats)
 // §4.3 step 3 text; {prefix} is row.toolNamePrefix so it names the platform tool (GP6/hint-names-platform-tool, D-M3-H2-2).
 export const RESUME_HINT = "This session may have run before. Call {prefix}ctx_resume for a summary of what happened.";
 export const SUBAGENT_SOURCE_PREFIX = "subagent:"; // §4.6 step 5 source label: + canonical name + ":" + turn
 export const RUN_WRAPPER_FILE = "run.mjs"; // §4.5 step 3 case B, D-M3-arch-3: next to hook.mjs
 export const RUN_WRAPPER_NODE = "node"; // case B wrapper command head
+export const RUN_WRAPPER_MIN_ARGS = 2; // D-SEC-SHELL-1 (M5): <dir>/run.mjs and the base64url command, the least a wrapper call carries
 // ADR-0016 case B deny reason (drafts.md deny-subagent-run, D-M3-F-7): the subagent has Bash and no ctx tools,
 // so the reason names only the run.mjs line the encoder puts above it, never a ctx_* tool.
 export const SUBAGENT_RUN_DENY = "context-mode: This command sends its body into the conversation.\nRun the command on the line above with Bash instead. It runs the same command in the same folder, indexes the full output and prints only the part that matches your intent, with the same exit code.";
@@ -779,6 +806,16 @@ export const D8_INTEGRITY_FIX = "doctor will heal context.db on the next run";
 export const D8_HEALED_LOSSLESS_DETAIL = "healed (lossless)";
 export function D8_HEALED_RECREATE_DETAIL(ts: string): string { return `healed by recreate — old data kept at context.db.${ts}.bak`; }
 export const INTEGRITY_OK = "ok"; // PRAGMA integrity_check single-row pass value
+// D-1672-INTEGRITY-CHILD-1 (#1672, ops/integrity.ts): a store over this size is checked by a process of its own.
+export const INTEGRITY_INLINE_MAX_BYTES = 128 * 1024 * 1024; // about 1.5 s of integrity_check in this process
+export const INTEGRITY_WAIT_MS = 2_000; // what one ctx_doctor call waits for that process
+export const INTEGRITY_POLL_MS = 50;
+export const INTEGRITY_FRESH_MS = 600_000; // a result counts this long, so the next call reads it
+export const INTEGRITY_RUN_MAX_MS = 3_600_000; // past this a pid in the file is another process's
+export const INTEGRITY_FILE_NAME = "integrity.json"; // <projectDir>/integrity.json
+export function D8_INTEGRITY_RUNNING_DETAIL(bytes: number): string {
+  return `integrity_check of ${Math.round(bytes / 1e6)} MB runs in the background; call ctx_doctor again for its result`;
+}
 export const HEAL_BACKUP_SUFFIX = ".bak"; // <file>.<ts>.bak
 // D-ORPHAN-WAL-1: context.db missing, its -wal/-shm left. D8 names each file and its size; the heal moves them whole
 // into <projectDir>/orphan-<UTC stamp>/ and starts a new context.db. Nothing is deleted or cut (D-NO-TRUNCATE-1).
@@ -1111,10 +1148,44 @@ export const SETTINGS_FILE = "settings.json"; // claude-code, gemini, qwen; pi u
 export const CLAUDE_USER_CONFIG_FILE = ".claude.json"; // $HOME/.claude.json
 export const HOOKS_JSON_FILE = "hooks.json"; // codex, zcode cli/
 export const CLAUDE_CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR"; // D-WF-CC-CONFIG-1: Claude Code user dir override (default ~/.claude)
+// D-SEC-RULE-FILES-1 (H1): Claude Code managed settings, per OS (code.claude.com/docs/en/settings "Settings files"): the
+// file, then every *.json of the drop-in dir in name order, read before every other settings file. Host facts, not tunables.
+export const MANAGED_SETTINGS_DIRS: Readonly<Record<"darwin" | "win32" | "linux", string>> = Object.freeze({
+  darwin: "/Library/Application Support/ClaudeCode", win32: "C:\\Program Files\\ClaudeCode", linux: "/etc/claude-code",
+});
+export const MANAGED_SETTINGS_FILE = "managed-settings.json";
+export const MANAGED_SETTINGS_DROPIN_DIR = "managed-settings.d";
+// D-SEC-READ-MATCH-1: the most link hops a Read rule check follows (the Linux ELOOP bound; a real chain never gets near it).
+// D-SEC-TOOL-RULES-1 (M1): the hook asked the user about one own-tool call that hits an ask rule; the tool runs that call
+// (by the host's call id) once. A grant the tool never took (the user said no) is dropped after ASK_GRANT_TTL_MS.
+export const ASK_GRANTS_DIR = "ask-grants"; // <projectDir>/ask-grants/<sha256 of the call id>
+export const ASK_GRANT_TTL_MS = 600_000;
+export const USER_ASK_REFUSED_SUFFIX = ": it runs only after your host asks you about this call. Run it again from a session where the context-mode hook runs, or remove the rule.";
+export const MAX_PARSED_RULES = 256; // user-deny parsePattern cache; cleared when full
+export const MAX_LINK_HOPS = 40;
+// D-SEC-SHELL-1 (M2): bash's $'...' escapes (bash(1) QUOTING): hex digits per escape letter, octal digits, \cX mask.
+export const ANSI_HEX_DIGITS: Readonly<Record<string, number>> = Object.freeze({ x: 2, u: 4, U: 8 });
+export const ANSI_OCTAL_DIGITS = 3;
+export const ANSI_CTRL_MASK = 0x1f;
+export const BYTE_MASK = 0xff;
+export const HEX_RADIX = 16;
+export const OCTAL_RADIX = 8;
+export const MAX_CODE_POINT = 0x10ffff;
+export const MANAGED_SETTINGS_DIR_ENV = "CM_MANAGED_SETTINGS_DIR"; // test seam: one more managed dir, read after the OS one; it can only add rules
 export const SETUP_BACKUP_DIR_NAME = "backups"; // <data root>/backups/<run id>/manifest.json: one setup run (setup/engine.ts Run)
 export const SETUP_MANIFEST_FILE = "manifest.json"; // #1327 D-1327-CODEX-ENV-1: the doctor reads which Codex config.toml setup wrote
 export const CODEX_HOME_ENV = "CODEX_HOME"; // D-N6-CODEX-HOME-2: Codex reads config.toml and hooks.json from here (default ~/.codex)
 export const COPILOT_HOME_ENV = "COPILOT_HOME"; // D-WIN-COPILOT-HOME-1: Copilot CLI replaces ~/.copilot as a whole with it (hooks/, skills/)
+// #1664 #1665 D-1664-COPILOT-MARKET-D3-1: Copilot CLI 1.0.129 copies a Marketplace plugin to <copilot dir>/installed-plugins/
+// <marketplace>/<plugin> (a direct install: <marketplace> = _direct) and records it in <copilot dir>/config.json (JSONC).
+export const COPILOT_STATE_FILE = "config.json";
+export const COPILOT_INSTALLED_KEY = "installedPlugins"; // [{ name, marketplace, cache_path, enabled }]
+export const COPILOT_INSTALLED_DIR = "installed-plugins";
+export const COPILOT_DIRECT_DIR = "_direct";
+export const COPILOT_PLUGIN_SUBDIR = "plugin"; // <plugin>/.github/plugin/{plugin,hooks}.json (D-1646-COPILOT-MARKET-1)
+export const COPILOT_PLUGIN_MANIFEST = "plugin.json";
+// Copilot's own verbs (1.0.129 --help): refresh the catalog, then update the plugin; npm + setup adds a second, standalone install.
+export const COPILOT_MARKET_UPDATE = `copilot plugin marketplace update ${PLUGIN_MARKETPLACE_NAME} && copilot plugin update ${SERVER_KEY}@${PLUGIN_MARKETPLACE_NAME}`;
 export const COPILOT_SESSION_CWD_ENV = "COPILOT_SESSION_CWD"; // D-1646-COPILOT-SESSION-CWD-1: the session folder Copilot CLI (1.0.129) gives a plugin server it starts in the plugin dir
 export const GEMINI_CLI_HOME_ENV = "GEMINI_CLI_HOME"; // D-R38-GEMINI-HOME-1: gemini-cli homedir() reads it before os.homedir(); <it>/.gemini holds settings.json and extensions/
 export const KIRO_HOME_ENV = "KIRO_HOME"; // D-WIN-KIRO-HOME-1: Kiro CLI V3 global dir override (hooks/, settings/mcp.json, skills/, agents/); default ~/.kiro
@@ -1251,6 +1322,14 @@ export const CODEX_OMIT_DEFERRED: readonly string[] = Object.freeze(["deferred"]
 // auto|prompt|approve) lets our own read-only ctx tools run, the same key the plugin mcp.json sets.
 export const CODEX_APPROVAL_MODE_FIELD = "default_tools_approval_mode";
 export const CODEX_APPROVAL_APPROVE = "approve";
+// #1655 D-1655-REMOVE-KEPT-1: the host's own command that unregisters our MCP entry, named when --remove keeps that entry
+// (codex-rs cli/src/mcp_cmd.rs run_remove: `codex mcp remove <NAME>` drops [mcp_servers.<NAME>] with its tables).
+export const HOST_MCP_REMOVE: Readonly<Partial<Record<AgentId, readonly string[]>>> = Object.freeze({
+  codex: Object.freeze(["codex", "mcp", "remove", SERVER_KEY]),
+});
+export function REMOVE_KEPT_LINE(key: string, file: string, remove: string | undefined): string {
+  return `Kept ${key} in ${file}: changed after setup, so it stays as it is.` + (remove === undefined ? " Edit the file to remove it." : ` To remove it: ${remove}`);
+}
 export const OWN_MCP_ENTRY: Readonly<Partial<Record<AgentId, OwnMcpEntry>>> = Object.freeze({
   codex: { file: [".codex", "config.toml"], key: ["mcp_servers", SERVER_KEY], fields: { [CODEX_OMIT_TOOLS_FROM_FIELD]: CODEX_OMIT_DEFERRED, [CODEX_APPROVAL_MODE_FIELD]: CODEX_APPROVAL_APPROVE } },
   openclaw: { file: [".openclaw", "openclaw.json"], key: ["mcp", "servers", SERVER_KEY] }, // the gateway reads mcp.servers; the plugin entry adds the in-process ctx_* tools

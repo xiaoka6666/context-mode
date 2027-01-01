@@ -5,11 +5,12 @@
 // D-M2-T11-1, D-M2-R4-1 (ingest byte budget, #961).
 import { z } from "zod/v4";
 import {
-  CANCELLED_LINE, COLLECT_MAX_BYTES, ECHO_MAX_BYTES, EXEC_TIMEOUT_MS, INDEX_WRITE_CHUNK, OUTPUT_CAP, RETENTION_SIZE_CAP_BYTES, SEARCH_PAGE_SIZE,
+  CANCELLED_LINE, COLLECT_MAX_BYTES, ECHO_MAX_BYTES, EXEC_TIMEOUT_MS, INDEX_WRITE_CHUNK, OUTPUT_CAP, RETENTION_SIZE_CAP_BYTES, SEARCH_PAGE_SIZE, STDERR_PREFIX,
 } from "../contracts/constants.ts";
 import { CtxError, formatError } from "../contracts/errors.ts";
 import type { BatchInput, Chunk, DbHandle, ToolContext, ToolReply } from "../contracts/types.ts";
 import { chunkText } from "../index/chunk.ts";
+import { layoutOf } from "../index/layout.ts";
 import { canonicalKey } from "../journal/append.ts";
 import { capBytes } from "../sandbox/cap.ts";
 import { buildChildEnv } from "../sandbox/env.ts";
@@ -18,6 +19,7 @@ import { runProcess } from "../sandbox/spawn.ts";
 import { closeDb, openDb } from "../store/db.ts";
 import { ftsInsert, ftsQuery, nextLabelSerial } from "../store/fts.ts";
 import { unknownField } from "./search.ts";
+import { checkCall } from "./user-rules.ts";
 
 export type { BatchInput } from "../contracts/types.ts";
 
@@ -72,7 +74,8 @@ export async function runPool<T>(
 
 // ---- steps 2-4, 11: run the commands ----
 
-interface CmdOut { head: string; block: string; exitCode: number | null; bytes: number; error: string | null; }
+// `err`: the block of its stderr when it exits 0 and printed some (D-1650-STDERR-OK-1).
+interface CmdOut { head: string; block: string; exitCode: number | null; bytes: number; error: string | null; err?: { head: string; block: string }; }
 
 function headOf(cmd: string): string {
   return MARKER + cmd + LINE_SEP;
@@ -100,10 +103,14 @@ async function runCommand(cmd: string, shell: string | null, ctx: ToolContext, d
   if (r.exitCode === null && r.stdout.length === 0 && r.stderr.length === 0) {
     return stoppedAt(cmd, formatError("SPAWN_FAILED", { detail: shell }));
   }
-  // impl/04 §2.3 step 12: stderr only on a non-zero exit.
+  // impl/04 §2.3 step 12: stderr joins the output on a non-zero exit; at exit 0 it is a block of its own (D-1650-STDERR-OK-1).
   const withErr = r.exitCode !== 0;
   const out = r.stdout.toString("utf8") + (withErr ? r.stderr.toString("utf8") : "");
-  return { head: headOf(cmd), block: headOf(cmd) + out, exitCode: r.exitCode, bytes: r.stdout.length + (withErr ? r.stderr.length : 0), error: null };
+  const errText = withErr ? "" : r.stderr.toString("utf8");
+  return {
+    head: headOf(cmd), block: headOf(cmd) + out, exitCode: r.exitCode, bytes: r.stdout.length + r.stderr.length, error: null,
+    ...(errText.trim() === "" ? {} : { err: { head: headOf(cmd), block: headOf(cmd) + STDERR_PREFIX + errText } }),
+  };
 }
 
 // ---- step 5: index, in INDEX_WRITE_CHUNK groups with the deadline checked before each group ----
@@ -134,8 +141,9 @@ function shown(chunks: Chunk[], heads: string[]): string[] {
 // D-M2-R4-1 (#961): one call ingests at most `budgetBytes` (the tool passes RETENTION_SIZE_CAP_BYTES).
 // Whole chunks only, in output order: the first chunk that would pass the budget ends the ingest and
 // the reply says how many bytes were indexed. No chunk is cut.
-function indexCombined(db: DbHandle, ctx: ToolContext, label: string, ran: CmdOut[], deadline: number, budgetBytes: number): Indexed {
-  const chunks = chunkText(ran.map((r) => r.block).join(BLOCK_SEP), "text");
+function indexCombined(db: DbHandle, ctx: ToolContext, label: string, ran: ReadonlyArray<{ head: string; block: string }>, deadline: number, budgetBytes: number): Indexed {
+  const text = ran.map((r) => r.block).join(BLOCK_SEP);
+  const chunks = chunkText(text, "text");
   const display = shown(chunks, ran.map((r) => r.head));
   const bodies = new Map<string, string>();
   const raw = new Map<string, string>(); // the indexed text with its `$ <command>` marker, for output no query showed
@@ -161,6 +169,7 @@ function indexCombined(db: DbHandle, ctx: ToolContext, label: string, ran: CmdOu
       bytes: groupBytes,
       chunkCount: group.length,
       createdAt: Date.now(),
+      layout: group.length === chunks.length ? layoutOf(text, chunks) : undefined, // D-1651-LAYOUT-1: a text stored as one source
     }, group);
     ids.push(id);
     for (const c of group) { bodies.set(chunkKey(id, c.ord), display[c.ord]); raw.set(chunkKey(id, c.ord), c.text); }
@@ -237,6 +246,9 @@ export async function runBatch(input: unknown, ctx: ToolContext, boundMs: number
     return { text, isError: true, sandboxBytes: 0 };
   }
   const { commands, queries }: BatchInput = parsed.data;
+  // D-SEC-TOOL-RULES-1 (M1): the user's deny and ask rules on every command, as the hook applies them.
+  const refused = checkCall("ctx_batch", { commands, queries }, ctx);
+  if (refused !== null) return refused;
   // Step 2 (Q8): one deadline for exec, index and search.
   const deadline = Date.now() + boundMs;
   const shell = findRuntime(SHELL);
@@ -262,12 +274,15 @@ export async function runBatch(input: unknown, ctx: ToolContext, boundMs: number
     const notRun = unrun === 0 ? [] : [unrun === 1 ? "Not run: command " + commands.length + "." : "Not run: commands " + (ran.length + 1) + " to " + commands.length + "."];
     const exitLine = earlier.length + lastExit.length + notRun.length === 0 ? null : [...earlier, ...lastExit, ...notRun].join(LINE_SEP);
     // Step 8 template, `[...]` kept as written (D-M2-T11-1): the caller holds its queries.
-    const footer = "more: ctx_search({queries:[...], source:" + JSON.stringify(label) + "})";
+    // D-1650-STDERR-OK-1: with stderr stored, the pointer says so.
+    const footer = (ran.some((r) => r.err !== undefined) ? "more, stderr too: " : "more: ") + "ctx_search({queries:[...], source:" + JSON.stringify(label) + "})";
     let notice: string | null;
     let showMore: boolean;
     try {
       // Steps 3-5: what ran is indexed, a stopped command's block carries its error line.
-      idx = indexCombined(db, ctx, label, ran, deadline, budgetBytes);
+      // D-1650-STDERR-OK-1: the stderr blocks come after every output, so the output chunks stay as they are.
+      const errs = ran.flatMap((r) => (r.err === undefined ? [] : [r.err]));
+      idx = indexCombined(db, ctx, label, [...ran, ...errs], deadline, budgetBytes);
       const stop = last.error;
       const cut = idx.indexed < idx.total ? "Indexed " + idx.indexed + " of " + idx.total + " B." : null;
       const timeout = formatError("TIMEOUT", { ms: boundMs });

@@ -1129,6 +1129,39 @@ describe("ADR-0002: a hook open never builds an index over the existing rows (#1
     }
   });
 
+  // #1671 (D-1671-NEWER-STORE-1): every harness copy shares one store per checkout, so a newer copy moves it past the
+  // version an older copy reads. Every ctx_* call and hook of the older copy then said "context.db schema is version 11,
+  // expected 9. Fix: run ctx_doctor.", and ctx_doctor changes nothing there (D8 only names the older copy). A newer store
+  // names the real route, the older copy's update; a store older than this build keeps "run ctx_doctor".
+  test("[#1671] a store newer than this build says which copy to update, for a writable and a read-only open; the db stays as it is", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1671-newer-")));
+    try {
+      const { repo, dbPath } = seedV9(root, "s-1671");
+      const db = new DatabaseSync(dbPath);
+      try {
+        db.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
+      } finally {
+        db.close();
+      }
+      const before = shape(dbPath);
+      const project = projectOf(dbPath, repo);
+      const want = `context.db schema is version ${SCHEMA_VERSION + 1}, newer than the ${SCHEMA_VERSION} this context-mode reads; your data stays as it is. Fix: update this context-mode with its agent's own update command (ctx_doctor D1 names it), then restart the agent.`;
+      for (const opts of [{}, { readOnly: true }, { inHook: true }]) {
+        await assert.rejects(openDb(project, opts), (err) => {
+          assert.ok(err instanceof CtxError);
+          assert.equal(err.code, "SCHEMA_STALE", JSON.stringify(opts));
+          assert.equal(err.message, want, JSON.stringify(opts));
+          return true;
+        });
+      }
+      const after = shape(dbPath);
+      assert.equal(after.version, SCHEMA_VERSION + 1, "the store never downgrades");
+      assert.deepEqual(after.rows, before.rows);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   // #1457 follow-up 2: the in-process entries (opencode plugin, pi extension) write the per-call row themselves, in the
   // host process (D-HF-INPROC-JOURNAL-1). That open ran the v10 step there, so the host waited for the index build. The
   // row is written first, the call returns, and the step runs after it, once, with every row kept; then D8 says ok.
@@ -1882,6 +1915,39 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
       const deleted = sweepDeadProjects(configDir);
       assert.ok(deleted.includes(okProject.projectKey));
       assert.ok(existsSync(corruptDir)); // corrupt one is skipped, not deleted
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1656: a folder under projects/ with no context.db is not a store the sweep can judge (a folder made by hand, or a
+  // hook's pending/ spool before its first store open). The sweep opened it, which made an empty context.db whose last
+  // access is 0, so the whole folder and every file in it were deleted on the server's first call.
+  test("#1656: sweepDeadProjects keeps a folder with no context.db, makes no store there, and still deletes a dead store", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-sweep-nodb-"));
+    const configDir = join(root, "cm-config");
+    try {
+      const oldTs = Date.now() - (C.PROJECT_DEAD_IDLE_DAYS + 1) * C.MS_PER_DAY;
+      const handDir = join(configDir, "projects", "unrelated");
+      mkdirSync(handDir, { recursive: true });
+      writeFileSync(join(handDir, "sentinel.txt"), "synthetic");
+      const spoolDir = join(configDir, "projects", "e5".repeat(8), C.HOOK_SPOOL_DIR);
+      mkdirSync(spoolDir, { recursive: true });
+      writeFileSync(join(spoolDir, "w.json"), "{}");
+      ageFiles(join(handDir, "sentinel.txt"), oldTs);
+      ageFiles(join(spoolDir, "w.json"), oldTs);
+      const dead = fakeProjectUnderConfig(configDir, "f6".repeat(8));
+      const db = await openDb(dead);
+      insertSource(db, { session_id: "s1", accessed_ts: oldTs });
+      closeDb(db);
+      ageFiles(dead.dbPath, oldTs);
+
+      const deleted = sweepDeadProjects(configDir);
+      assert.deepEqual(deleted, [dead.projectKey], "only the dead store goes");
+      assert.equal(readFileSync(join(handDir, "sentinel.txt"), "utf8"), "synthetic");
+      assert.equal(readFileSync(join(spoolDir, "w.json"), "utf8"), "{}");
+      assert.ok(!existsSync(join(handDir, "context.db")), "the sweep makes no store in a folder it did not find one in");
+      assert.ok(!existsSync(join(configDir, "projects", "e5".repeat(8), "context.db")));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

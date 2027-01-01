@@ -49,7 +49,7 @@ export const ADAPTERS: readonly AdapterRow[] = Object.freeze([
     nativeTools: { shell: ["run_shell_command"], read: ["read_file"], grep: ["grep_search"], webfetch: ["web_fetch"] }, execReadOnlyHint: false,
     // D-FU-GCH-1: no SessionStart. Claude Code also loads hooks/hooks.json (Gemini's file) and would run a SessionStart
     // entry through /bin/sh, which fails on ${extensionPath}. Gemini's SessionStart only sent the resume hint (compact never
-    // arrives there), and GP6 forbids that hint on BeforeAgent, so Gemini goes without it.
+    // arrives there), and GP6 forbids that hint on BeforeAgent, so Gemini goes without it (D-1670-RESUME-ROWS-1).
     eventMap: { UserPromptSubmit: "BeforeAgent", PreToolUse: "BeforeTool", PostToolUse: "AfterTool", PreCompact: "PreCompress" },
     compactDelivery: "pending-flag", compactSummary: "none", hookTimeoutMs: HOOK_TIMEOUT_MS, denyChannel: "deny-reason",
     hookChannel: { kind: "package", path: "hooks/hooks.json" }, skillChannel: { kind: "package", path: "skills" }, // ADR-0020
@@ -147,6 +147,7 @@ const BY_ID = new Map<AgentId, AdapterRow>(ADAPTERS.map((r) => [r.id, r]));
 // gemini: AfterTool decision deny + reason replaces the result (D-HA-GEMINI-REPLACE-1).
 // opencode: the plugin sets result.content (2.x) or output.output (1.19) in-process; both hosts read that object back
 // after the hook (D-R54-OC-REPLACE-1, #1347). Not in DUMP_REPLACE_ROWS: execute.before can deny a large cat first.
+// codex is out: its replace is per call, not per row (D-1666-CODEX-REPLACE-1, src/core/hooks/codex-run.ts), so its denies stay.
 // openclaw: the plugin entry writes the encoded replace text back into the host's result object in-process, same
 // channel as OpenCode; execute.before can deny a large cat first too, so it stays out of DUMP_REPLACE_ROWS as well.
 const REPLACE_ROWS: ReadonlySet<AgentId> = new Set<AgentId>(["claude-code", "gemini", "copilot-cli", "pi", "opencode", "omp", "openclaw"]); // omp: the Pi tool_result rewrite (ADR-0026)

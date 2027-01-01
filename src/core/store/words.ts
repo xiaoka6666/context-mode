@@ -4,6 +4,18 @@
 // every other code point separates. blankTokens (trigram query): NUL and the JS whitespace set separate;
 // punctuation stays inside a token, as it did with the old whitespace split.
 
+// D-SEARCH-2: common English words that carry no search signal (v1 src/store.ts STOPWORDS, general part).
+// Shared by search (fts.ts) and the replace handle hint (hooks/handle-query.ts, #1667).
+export const STOPWORDS: ReadonlySet<string> = new Set([
+  "a", "an", "the", "and", "or", "of", "to", "in", "on", "at", "by", "is", "be", "it", "as", "do", "i",
+  "for", "are", "but", "not", "you", "all", "can", "had", "her", "was", "one", "our", "out", "has", "his",
+  "how", "its", "may", "who", "did", "get", "got", "let", "she", "too", "will", "with", "this", "that",
+  "from", "they", "been", "have", "some", "them", "than", "each", "into", "your", "could", "would",
+  "about", "which", "their", "there", "other", "should", "also", "very", "when", "what", "then", "these",
+  "those", "being", "does", "both", "while", "where", "here", "were", "much", "any", "my", "me", "we",
+]);
+
+
 // Unicode 17.0 letters and digits (\p{L}, \p{N}) at or above U+0080: flat [lo, hi] pairs, ascending.
 // ASCII is checked in isWordChar. Generated once by a loop over /[\p{L}\p{N}]/u; the test checks every code point.
 // #1618 D-1618-WORD-TABLE-UNICODE-1: the table is fixed, so a token is the same on every runtime. A runtime with newer
@@ -156,6 +168,21 @@ export function isWordChar(cp: number): boolean {
     else return true;
   }
   return false;
+}
+
+/** #1677 D-1677-DOTLESS-I-1: the spellings of a query word that differ only by the case of the dotless ı. The store folds I
+ *  to i and keeps ı (U+0131), so KAPI and kapı are two terms. The word as typed comes first, then all small, all capital
+ *  and first letter capital, each only when the store reads it as another term. A word with no ı and no I is returned alone. */
+export function dotlessForms(word: string): string[] {
+  if (!word.includes("\u0131") && !word.includes("I")) return [word];
+  const small = word.replaceAll("I", "\u0131");
+  const capital = word.replaceAll("\u0131", "I");
+  const out = new Map<string, string>();
+  for (const w of [word, small, capital, capital.slice(0, 1) + small.slice(1)]) {
+    const term = w.replaceAll("I", "i");
+    if (!out.has(term)) out.set(term, w);
+  }
+  return [...out.values()];
 }
 
 /** #1584 D-1584-CJK-SHORT-1: a letter of a script written without spaces between words, which unicode61 keeps as one

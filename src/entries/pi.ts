@@ -60,6 +60,10 @@ interface PiResultPatch {
 }
 
 type PiEvent = Record<string, unknown>;
+// D-1674-PI-NESTED-1 (#1674): a call another tool made (Pi 1.12 ctx.executeTool, codemode) names its caller; the hook
+// then leaves its result whole and skips the one-read deny, since the result goes back to that tool, not to the model.
+const parentOf = (event: PiEvent): { parentToolCallId?: string } =>
+  typeof event.parentToolCallId === "string" && event.parentToolCallId !== "" ? { parentToolCallId: event.parentToolCallId } : {};
 
 function str(v: unknown): string {
   return typeof v === "string" ? v : "";
@@ -216,12 +220,20 @@ export function hostExtension(pi: PiApi, host: PiHostId = "pi"): void {
     return reply;
   }
 
+  /** D-1649-PI-SCHEMA-DIALECT-1 (#1649): the input schema with no `$schema`. A Pi fork that checks arguments with a
+   *  draft-07 Ajv (gsd-pi 3.0.0: `ajv.compile(tool.parameters)`) threw on the 2020-12 dialect URI on the first call of
+   *  each session. The keywords the tools use read the same in both dialects, so each validator reads its own. */
+  function piParameters(tool: RegisteredTool<unknown>): Record<string, unknown> {
+    const { $schema: _dialect, ...parameters } = z.toJSONSchema(tool.schema) as Record<string, unknown>;
+    return parameters;
+  }
+
   function piTool(tool: RegisteredTool<unknown>): PiTool {
     return {
       name: tool.name,
       label: tool.name,
       description: tool.description,
-      parameters: z.toJSONSchema(tool.schema),
+      parameters: piParameters(tool),
       loadMode: "essential",
       // #1438: Pi checks `parameters` before execute, so a bad call got Pi's multi-line text. This hook runs first
       // and throws our one line with the corrected call; a good call passes through unchanged (same object).
@@ -305,7 +317,7 @@ export function hostExtension(pi: PiApi, host: PiHostId = "pi"): void {
   // impl/12 §3.4: allow returns nothing; a deny is Pi's {block, reason} (impl/10 §10).
   pi.on("tool_call", async (event, ctx) => {
     identify(ctx);
-    const out = await hook({ type: "tool_call", toolName: event.toolName, toolCallId: event.toolCallId, input: event.input, ...routed() }, turn, ctx);
+    const out = await hook({ type: "tool_call", toolName: event.toolName, toolCallId: event.toolCallId, input: event.input, ...parentOf(event), ...routed() }, turn, ctx);
     return checkPermission(out);
   });
 
@@ -315,9 +327,10 @@ export function hostExtension(pi: PiApi, host: PiHostId = "pi"): void {
   pi.on("tool_result", async (event, ctx) => {
     identify(ctx);
     const out = await hook({
-      type: "tool_result", toolName: event.toolName, toolCallId: event.toolCallId, input: event.input,
+      type: "tool_result", toolName: event.toolName, toolCallId: event.toolCallId, input: event.input, ...parentOf(event),
       content: textOf(event.content), isError: event.isError === true,
       keep: excludedTools(pi, host).includes(str(event.toolName)), ...routed(),
+      ...(host === "omp" ? { details: event.details } : {}), // D-1661-OMP-STATUS-1: decodeOmp reads the bash state
     }, turn, ctx);
     if (out.stdout === "") return undefined;
     const patch: PiResultPatch = { content: [{ type: "text", text: out.stdout }] };

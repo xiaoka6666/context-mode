@@ -463,7 +463,7 @@ describe("ADR-0016: replace pointer the caller can call (#1342, #1358)", () => {
   test("#1358 main-session MCP result: query is never empty, and the search.mjs line returns a middle line from any cwd", async () => {
     const p = post({ tool_use_id: "tu-mcp", tool_name: "mcp__atlassian__getJiraIssue", tool_input: { issueIdOrKey: "X" }, tool_response: [{ type: "text", text: big(400, "JIRA") }] });
     const r = await replaced(p);
-    // D-1439-ORDERED-HANDLE-1: the handle line now also names the ordered read ([""] in order); the main query
+    // D-1439-ORDERED-HANDLE-1: the handle line now also names the ordered read ([""] for all); the main query
     // itself is still never empty (#1358): it is the tool name.
     assert.equal(r.includes(CC + 'ctx_search({queries:[""]'), false, r);
     assert.ok(r.includes(CC + "ctx_search({queries:[\"mcp__atlassian__getJiraIssue\"]"), "the main pointer stays: " + r);
@@ -558,6 +558,17 @@ describe("ADR-0016: replace pointer the caller can call (#1342, #1358)", () => {
     }
   });
 
+  test("[#1651] D-1651-LAYOUT-1: a replaced Bash output reads back with its own blank lines and CR", async () => {
+    for (const text of [Array.from({ length: 600 }, (_, i) => "line " + i).join("\n\n\n") + "\n", Array.from({ length: 700 }, (_, i) => "row " + i + "\r\n").join("")]) {
+      const r = await replaced(bash1466(sid1466(), "cat gaps-" + text.length + ".txt", text));
+      const s = runTwin(twinOf(r), "");
+      assert.equal(s.status, 0, s.stderr);
+      const n = Buffer.byteLength(text);
+      assert.ok(s.stdout.slice(0, s.stdout.indexOf("\n")).endsWith(" in order, bytes 0-" + n + " of " + n + ":"), s.stdout.slice(0, 200));
+      assert.ok(s.stdout.slice(s.stdout.indexOf("\n") + 1) === text + "\n", JSON.stringify(s.stdout.slice(0, 200)));
+    }
+  });
+
   test("#1466 the agent's Bash call that runs the printed search.mjs twin passes whole; a search.mjs of another dir is still replaced", async () => {
     const text = big(400, "issue");
     const S1 = sid1466();
@@ -621,6 +632,17 @@ describe("ADR-0016: run wrapper", { concurrency: CONC }, () => {
     assert.equal(r.stdout, "exit 0 · 6 B\nhello\n");
   });
 
+  test("[#1650] D-1650-STDERR-OK-1: run.mjs names the stderr of a command that exits 0, and its search.mjs call reads it", (t) => {
+    const { run, search } = fixture(t);
+    const short = run([b64("echo hello; echo 'WARN old' >&2"), b64("[]")]);
+    assert.deepEqual([short.status, short.stdout], [0, "exit 0 · 6 B\nhello\nstderr: WARN old\n"]);
+    const long = run([b64("echo hello; i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo \"WARN $i\" >&2; done"), b64("[]")]);
+    const m = long.stdout.match(/\nstderr, \d+ B: node .*search\.mjs\S* (\d+) ''\n$/);
+    assert.ok(long.status === 0 && m, long.stdout);
+    const read = search([m[1], ""]);
+    assert.ok(read.stdout.includes("WARN 1\n") && read.stdout.includes("WARN 40"), read.stdout);
+  });
+
   test("[M3] run.mjs: the subagent sees the command's own exit code", (t) => {
     const { run } = fixture(t);
     const r = run([b64("echo out; echo err >&2; exit 3"), b64("[]")]);
@@ -636,6 +658,52 @@ describe("ADR-0016: run wrapper", { concurrency: CONC }, () => {
     assert.ok(r.stderr.startsWith(C.USER_DENY_REASON_PREFIX), r.stderr);
     assert.equal(r.stdout, "");
     assert.equal(existsSync(join(ws, "marker")), false);
+  });
+
+  // D-SEC-SHELL-1 (M5): run.mjs took the deny list on its argv as the whole policy, so a run.mjs call written with an
+  // empty list ran any command. It now reads the project's and the user's own rules too, deny and ask: a command an ask
+  // rule covers cannot be asked about here, so it is refused.
+  test("[D-SEC-SHELL-1] M5: run.mjs reads the user's own rules, not only the list on its argv", (t) => {
+    const { ws, run } = fixture(t);
+    mkdirSync(join(ws, ".claude"), { recursive: true });
+    writeFileSync(join(ws, ".claude", "settings.json"), JSON.stringify({ permissions: { deny: ["Bash(touch:*)"], ask: ["Bash(mkdir:*)"] } }));
+    const denied = run([b64("touch marker"), b64("[]")]);
+    assert.equal(denied.status, C.RUN_FAIL_EXIT, denied.stdout);
+    assert.ok(denied.stderr.startsWith(C.USER_DENY_REASON_PREFIX + "Bash(touch:*)"), denied.stderr);
+    assert.equal(existsSync(join(ws, "marker")), false);
+    const asked = run([b64("mkdir made"), b64("[]")]);
+    assert.equal(asked.status, C.RUN_FAIL_EXIT, asked.stdout);
+    assert.ok(asked.stderr.includes("Bash(mkdir:*)"), asked.stderr);
+    assert.equal(existsSync(join(ws, "made")), false);
+    const ok = run([b64("echo fine"), b64("[]")]);
+    assert.equal(ok.status, 0, ok.stderr);
+  });
+
+  // D-SEC-TOOL-RULES-1 (M1): the hook asks about the Bash run.mjs line by the command inside it; once the user said yes
+  // (the host runs the call), run.mjs runs that command once. A second run of it is asked about again.
+  test("[D-SEC-TOOL-RULES-1] run.mjs runs an ask-rule command once after the hook asked about it", async (t) => {
+    const { ws, bundle, run } = fixture(t);
+    mkdirSync(join(ws, ".claude"), { recursive: true });
+    writeFileSync(join(ws, ".claude", "settings.json"), JSON.stringify({ permissions: { ask: ["Bash(mkdir:*)"] } }));
+    const home = join(ws, ".."); // run.mjs runs with HOME there
+    const args = [b64("mkdir made"), b64("[]")];
+    const command = "node " + JSON.stringify(join(bundle, "run.mjs")) + " " + args.join(" ");
+    const saved = process.env[C.DATA_DIR_ENV];
+    process.env[C.DATA_DIR_ENV] = join(home, ".context-mode"); // the project dir comes from the process env (D-M1-T3-5)
+    let hook;
+    try {
+      hook = await handleHook("claude-code", { hook_event_name: "PreToolUse", session_id: "s-run-ask", cwd: ws, tool_name: "Bash", tool_input: { command } }, { PATH: process.env.PATH, HOME: home, USERPROFILE: home });
+    } finally {
+      if (saved === undefined) delete process.env[C.DATA_DIR_ENV]; else process.env[C.DATA_DIR_ENV] = saved;
+    }
+    assert.equal(JSON.parse(hook.stdout).hookSpecificOutput?.permissionDecision, "ask", hook.stdout);
+    const first = run(args);
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(existsSync(join(ws, "made")), true);
+    rmSync(join(ws, "made"), { recursive: true });
+    const second = run(args);
+    assert.equal(second.status, C.RUN_FAIL_EXIT, "a grant is for one run: " + second.stdout);
+    assert.ok(second.stderr.includes("Bash(mkdir:*)"), second.stderr);
   });
 
   test("[M3] run.mjs: a routing deny (the reason the hook sent it here) does not refuse the command", (t) => {

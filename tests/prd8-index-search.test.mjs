@@ -1478,6 +1478,39 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         }
       });
 
+      // #1677: Turkish has two letters, dotless ı/I and dotted i/İ. The store folds I to i and keeps ı, so one word had two
+      // or three index terms by its case, and a query found only the spelling it was typed in.
+      test("[#1677] D-1677-DOTLESS-I-1: a word with ı finds its lower-case, title-case and capital spellings; English queries match the same terms", async () => {
+        const { db, root, project } = await freshDb("1677".repeat(4));
+        try {
+          const put = (text) => ftsInsert(db, src({ sessionId: "s1", worktree: project.worktree }), [{ ord: 0, text, bytes: Buffer.byteLength(text) }]);
+          const find = (q) => ftsQuery(db, q, "session", project, "s1", 10, 0).map((h) => h.sourceId).sort((a, b) => a - b);
+          const door = put("KAPI AÇIK");
+          const heat = [put("ısıtma devresi"), put("Isıtma devresi"), put("ISITMA DEVRESİ")];
+          const temp = [put("sıcaklık sensörü arızalı"), put("SICAKLIK SENSÖRÜ ARIZALI")];
+          const index = [put("CREATE INDEX on users"), put("the index is stale")];
+          assert.deepEqual(find("kapı"), [door]);
+          for (const q of ["ısıtma", "Isıtma", "ISITMA"]) assert.deepEqual(find(q), heat, q);
+          for (const q of ["sıcaklık", "Sıcaklık", "SICAKLIK", "caklık"]) assert.deepEqual(find(q), temp, q);
+          for (const q of ["INDEX", "Index", "index"]) assert.deepEqual(find(q), index, q);
+          // Every word present, each in another case, is still a full match.
+          const both = ftsQuery(db, "sıcaklık arızalı", "session", project, "s1", 10, 0);
+          assert.deepEqual(both.map((h) => h.full), [true, true]);
+          assert.deepEqual(ftsQuery(db, "sıcaklık -", "session", project, "s1", 10, 0).map((h) => h.full), [true, true], "a word with no token is skipped");
+          assert.deepEqual(rankTexts(["KAPI AÇIK", "pencere"], "kapı açık").map((s) => s > 0), [true, false]);
+          assert.deepEqual(rankTexts(["KAPI AÇIK", "pencere"], "kapı", "any").map((s) => s > 0), [true, false]);
+        } finally {
+          closeDb(db);
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      test("[#1677] D-1677-DOTLESS-I-1: the snippet window is the block with the word, in either case", () => {
+        const filler = Array.from({ length: 60 }, (_, i) => "dolgu satiri " + i + " burada").join("\n\n");
+        assert.ok(highlight(filler + "\n\nKAPI kilidi bozuk\n\n" + filler, "kapı", 200).includes("KAPI kilidi"));
+        assert.ok(highlight(filler + "\n\nkapı kilidi bozuk\n\n" + filler, "KAPI", 200).includes("kapı kilidi"));
+      });
+
       // #1596 D-1596-TOKEN-CUT-1: a single line over MAX_CHUNK_BYTES was cut at a code point, so a token across the cut
       // was whole in no chunk and its full spelling had no hit. The cut stays (the ordered read rebuilds the text from the
       // chunk sizes); the chunk before it carries the whole token in its title, which both FTS tables index.
@@ -2814,6 +2847,78 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         }
       });
 
+      // #1651: the chunks are spans of the text with "\n" line ends, and the blank lines between them are in no chunk. The
+      // ordered read put one blank line back for every gap, so runs of blank lines, CR and a BOM were gone while its head
+      // line said the source was complete.
+      const LAYOUTS = {
+        gaps: Array.from({ length: 600 }, (_, i) => "line " + i).join("\n\n\n") + "\n",
+        crlf: Array.from({ length: 600 }, (_, i) => "row " + i + "\r\n").join(""),
+        mixed: "HTTP/1.1 200 OK\r\nServer: x\r\n\r\n\n\nbody one\nbody two\r\n\n\n\n\nend\n\n\n",
+        lead: "\ufeff\n\n\nfirst\n\nsecond",
+        long: "a".repeat(9000) + "\n\n\n\n" + Array.from({ length: 2000 }, (_, i) => "long " + i).join("\n") + "\n\n\nlast",
+        python: "def a():\n    return 1\n\n\ndef b():\n    return 2\n\n\nclass C:\n\n    x = 1\n",
+      };
+      const readWhole = async (source, root) => {
+        let got = "";
+        let args = { queries: [""], source };
+        for (let calls = 0; calls < 20; calls++) {
+          const r = await ctxSearch.handler(args, ctxFor(root));
+          assert.equal(r.isError, false, r.text);
+          got += pageText(r.text);
+          const at = r.text.lastIndexOf("\nMore: ");
+          if (at < 0) return { got, head: r.text.slice(0, r.text.indexOf("\n")) };
+          args = callArgs(r.text.slice(at + 1));
+        }
+        throw new Error("no last page");
+      };
+
+      test("[#1651] D-1651-LAYOUT-1: the in-order read gives back blank lines, CR and a BOM; its byte count is the text's", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1651-"));
+        try {
+          for (const [source, content] of Object.entries(LAYOUTS)) {
+            await ctxIndex.handler({ content, source }, ctxFor(root));
+            const { got, head } = await readWhole(source, root);
+            assert.ok(got === content, source + ": " + JSON.stringify(got.slice(0, 80)) + " is not " + JSON.stringify(content.slice(0, 80)));
+            const n = Buffer.byteLength(content);
+            assert.ok(head.endsWith("-" + n + " of " + n + ":"), head);
+          }
+          // A text the chunks already give back stores nothing more, and a last line end stays out as before.
+          const db = await openDb(ctxFor(root).project);
+          try {
+            const rows = () => Number(db.raw.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'layout:%'").get().n);
+            assert.equal(rows(), Object.keys(LAYOUTS).length);
+            await ctxIndex.handler({ content: "one\n\ntwo\nthree\n", source: "plain" }, ctxFor(root));
+            assert.equal(rows(), Object.keys(LAYOUTS).length);
+            assert.equal((await readWhole("plain", root)).got, "one\n\ntwo\nthree");
+          } finally {
+            closeDb(db);
+          }
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      test("[#1651] D-1651-LAYOUT-1: a file whose blank lines alone changed is stored again; a purge leaves no layout row", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1651b-"));
+        try {
+          writeFileSync(join(root, "a.py"), "x = 1\n\ny = 2\n");
+          await ctxIndex.handler({ path: "a.py" }, ctxFor(root));
+          writeFileSync(join(root, "a.py"), "x = 1\n\n\n\ny = 2\n");
+          await ctxIndex.handler({ path: "a.py" }, ctxFor(root));
+          assert.equal((await readWhole("a.py", root)).got, "x = 1\n\n\n\ny = 2\n");
+          assert.ok((await ctxIndex.handler({ path: "a.py" }, ctxFor(root))).text.includes("Unchanged since"));
+          await ctxPurge.handler({ project: true }, ctxFor(root));
+          const db = await openDb(ctxFor(root).project);
+          try {
+            assert.equal(Number(db.raw.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'layout:%'").get().n), 0);
+          } finally {
+            closeDb(db);
+          }
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
       // D-1372-ORDERED-READ-1: a query with words that match stays the ranked reply, byte for byte as on main 47b03fcc
       // (golden: byte size and sha256 of the reply text, page 1, page 2 and a two-query call with no source).
       test("D-1372-ORDERED-READ-1: a ranked query reply is unchanged byte for byte", async () => {
@@ -3863,6 +3968,165 @@ describe("PRD-v2 section 8 / ctx_index", () => {
       assert.equal(tls.text, "Fetch failed: 403. Fix: check the URL or proxy.", "the CONNECT reached the proxy");
       assert.ok(p.seen.some((x) => x.method === "CONNECT" && x.url === "docs.parity.test:443"), JSON.stringify(p.seen));
     } finally {
+      await p.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // D-SEC-SEARCH-RULES-1 (L5): a file indexed before a Read deny rule covered it stayed searchable: ctx_search returned its
+  // text, named it by source, listed it on the timeline, and ctx_resume listed it. The stored path sources a Read deny rule
+  // covers now are left out of every search and resume reply, and a search that names one is refused.
+  test("[D-SEC-SEARCH-RULES-1] L5: a path source a Read deny rule covers now is out of ctx_search and ctx_resume", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-l5-")));
+    const home = join(root, "home");
+    const proj = join(root, "proj");
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    mkdirSync(join(proj, "secret"), { recursive: true });
+    writeFileSync(join(proj, "secret", "key.txt"), "lfivesecretword here\n");
+    writeFileSync(join(proj, "open.txt"), "lfiveopenword here\n");
+    const savedHome = process.env.HOME;
+    const savedProfile = process.env.USERPROFILE;
+    process.env.HOME = home;
+    process.env.USERPROFILE = home; // Windows reads the home dir from USERPROFILE
+    try {
+      const k = "5".repeat(16);
+      const ctx = { project: { projectKey: k, projectDir: join(root, "projects", k), dbPath: join(root, "projects", k, "context.db"), worktree: proj, containmentRoot: proj, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" }, agent: "claude-code", sessionId: "s-l5", turn: 1, signal: new AbortController().signal };
+      assert.equal((await ctxIndex.handler({ path: "." }, ctx)).isError, false);
+      const db = await openDb(ctx.project);
+      try {
+        appendEvent(db, { session_id: "s-l5", worktree: proj, agent: "claude-code", kind: "prompt", tool: null, key: null, path: null, ok: 1, exit_code: null, bytes: 0, body: "lfivesecretword lfiveopenword", turn: 1, sandbox_bytes: 0, returned_bytes: 0 });
+      } finally { closeDb(db); }
+      const search = (input) => ctxSearch.handler(input, ctx);
+      const { ctxResume } = await import("../src/core/tools/resume.ts");
+      assert.ok((await search({ queries: ["lfivesecretword"] })).text.includes("lfivesecretword here"), "no rule yet: found");
+      writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ permissions: { deny: ["Read(./secret/**)"] } }));
+      const hit = await search({ queries: ["lfivesecretword"] });
+      assert.ok(!hit.text.includes("lfivesecretword here"), hit.text);
+      assert.ok((await search({ queries: ["lfiveopenword"] })).text.includes("lfiveopenword here"));
+      const named = await search({ queries: ["here"], source: "secret/key.txt" });
+      assert.equal(named.isError, true, named.text);
+      assert.equal(named.text, C.USER_DENY_REASON_PREFIX + "Read(./secret/**)");
+      const timeline = await search({ queries: [], sort: "timeline" });
+      assert.ok(!timeline.text.includes("secret/key.txt"), timeline.text);
+      assert.ok(timeline.text.includes("open.txt"), timeline.text);
+      const resume = await ctxResume.handler({}, ctx);
+      assert.ok(!resume.text.includes("secret/key.txt"), resume.text);
+      assert.ok(resume.text.includes("open.txt"), resume.text);
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // D-SEC-SEARCH-LINK-1 (L5 x S0): a file indexed by a link name before a Read deny rule covered its target stayed in
+  // every search and resume reply (alias.txt -> .env, then Read(.env)): the stored label was matched as written only, while
+  // the S0 check (readRuleHit) that refuses ctx_index(alias.txt) also reads the link hops and the real path. Records an older
+  // build made are the same rows, so they are covered with no purge.
+  test("[D-SEC-SEARCH-LINK-1] a source indexed by a link name before a Read deny rule covered its target is out of ctx_search and ctx_resume", { skip: process.platform === "win32" ? "symlinks need a privilege on Windows" : false }, async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-l5-link-")));
+    const home = join(root, "home");
+    const proj = join(root, "proj");
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    mkdirSync(join(proj, "secret"), { recursive: true });
+    writeFileSync(join(proj, ".env"), "API_TOKEN=lfivelinkenvword\n");
+    writeFileSync(join(proj, "secret", "key.txt"), "lfivelinkdirword here\n");
+    writeFileSync(join(proj, "open.txt"), "lfivelinkopenword here\n");
+    symlinkSync(".env", join(proj, "alias.txt")); // a relative link to a denied file
+    symlinkSync("alias.txt", join(proj, "chain.txt")); // a chained link
+    symlinkSync("secret", join(proj, "aliasdir")); // a link to a denied folder
+    const savedHome = process.env.HOME;
+    const savedProfile = process.env.USERPROFILE;
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    try {
+      const k = "6".repeat(16);
+      const ctx = { project: { projectKey: k, projectDir: join(root, "projects", k), dbPath: join(root, "projects", k, "context.db"), worktree: proj, containmentRoot: proj, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" }, agent: "claude-code", sessionId: "s-l5-link", turn: 1, signal: new AbortController().signal };
+      for (const path of ["alias.txt", "chain.txt", "aliasdir/key.txt", "open.txt"]) {
+        assert.equal((await ctxIndex.handler({ path }, ctx)).isError, false, path);
+      }
+      const db = await openDb(ctx.project);
+      try {
+        appendEvent(db, { session_id: "s-l5-link", worktree: proj, agent: "claude-code", kind: "prompt", tool: null, key: null, path: null, ok: 1, exit_code: null, bytes: 0, body: "lfivelinkopenword", turn: 1, sandbox_bytes: 0, returned_bytes: 0 });
+      } finally { closeDb(db); }
+      const search = (input) => ctxSearch.handler(input, ctx);
+      const { ctxResume } = await import("../src/core/tools/resume.ts");
+      assert.ok((await search({ queries: ["lfivelinkenvword"] })).text.includes("lfivelinkenvword"), "no rule yet: found");
+      writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ permissions: { deny: ["Read(.env)", "Read(./secret/**)"] } }));
+      for (const word of ["lfivelinkenvword", "lfivelinkdirword"]) {
+        const hit = await search({ queries: [word] });
+        assert.ok(!hit.text.includes(word), hit.text);
+      }
+      assert.ok((await search({ queries: ["lfivelinkopenword"] })).text.includes("lfivelinkopenword here"));
+      for (const [source, rule] of [["alias.txt", "Read(.env)"], ["chain.txt", "Read(.env)"], ["aliasdir/key.txt", "Read(./secret/**)"]]) {
+        const named = await search({ queries: ["here"], source });
+        assert.equal(named.isError, true, named.text);
+        assert.equal(named.text, C.USER_DENY_REASON_PREFIX + rule);
+      }
+      const timeline = await search({ queries: [], sort: "timeline" });
+      for (const label of ["alias.txt ", "chain.txt ", "aliasdir/key.txt "]) assert.ok(!timeline.text.includes(label), timeline.text);
+      assert.ok(timeline.text.includes("open.txt"), timeline.text);
+      const resume = await ctxResume.handler({}, ctx);
+      for (const label of ["alias.txt", "chain.txt", "aliasdir/key.txt"]) assert.ok(!resume.text.includes(label), resume.text);
+      assert.ok(resume.text.includes("open.txt"), resume.text);
+      // The targets removed since (.env and secret/ gone, the links left dangling): readlink still names them, so the
+      // stored text stays out. A new rule set checks every source again, as a new server does.
+      rmSync(join(proj, ".env"));
+      rmSync(join(proj, "secret"), { recursive: true });
+      writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ permissions: { deny: ["Read(.env)", "Read(./secret/**)", "Bash(rm:*)"] } }));
+      for (const word of ["lfivelinkenvword", "lfivelinkdirword"]) {
+        const hit = await search({ queries: [word] });
+        assert.ok(!hit.text.includes(word), "dangling link: " + hit.text);
+      }
+      assert.ok((await search({ queries: ["lfivelinkopenword"] })).text.includes("lfivelinkopenword here"));
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // D-SEC-WEBFETCH-1 (H4): the user's WebFetch rules (`WebFetch(domain:host)`, a URL glob, the bare name) never reached
+  // ctx_index(url), and a redirect went to any host. The deny and ask rules now apply to the URL and to every redirect hop,
+  // before the hop is fetched.
+  test("[D-SEC-WEBFETCH-1] H4: WebFetch deny and ask rules apply to ctx_index(url) and to every redirect hop", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-h4-")));
+    const home = join(root, "home");
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ permissions: {
+      deny: ["WebFetch(domain:blocked.parity.test)", "WebFetch(http://docs.parity.test/private/*)"], ask: ["WebFetch(domain:asked.parity.test)"],
+    } }));
+    const p = await recordingProxy((req, res) => {
+      if (req.url.endsWith("/hop")) { res.writeHead(302, { location: "http://sub.blocked.parity.test/secret" }); res.end(); return true; }
+      if (req.url.endsWith("/hop-ask")) { res.writeHead(302, { location: "http://asked.parity.test/page" }); res.end(); return true; }
+      return false;
+    });
+    const savedHome = process.env.HOME;
+    const savedProfile = process.env.USERPROFILE;
+    process.env.HOME = home;
+    process.env.USERPROFILE = home; // Windows reads the home dir from USERPROFILE
+    try {
+      const ctx = { ...ctxFor(root), agent: "claude-code" };
+      const dnsMap = { "blocked.parity.test": "203.0.113.8", "sub.blocked.parity.test": "203.0.113.9", "asked.parity.test": "203.0.113.10" };
+      const index = (url) => withDns(dnsMap, () => withProxyEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}` }, () => ctxIndex.handler({ url }, ctx)));
+      const denied = await index("http://blocked.parity.test/page");
+      assert.equal(denied.isError, true, denied.text);
+      assert.equal(denied.text, C.USER_DENY_REASON_PREFIX + "WebFetch(domain:blocked.parity.test)");
+      assert.equal((await index("http://sub.blocked.parity.test/page")).isError, true, "a subdomain is the domain's");
+      assert.equal((await index("http://docs.parity.test/private/x")).text, C.USER_DENY_REASON_PREFIX + "WebFetch(http://docs.parity.test/private/*)");
+      const hop = await index("http://docs.parity.test/hop");
+      assert.equal(hop.text, C.USER_DENY_REASON_PREFIX + "WebFetch(domain:blocked.parity.test)", "the redirect target is checked: " + hop.text);
+      const asked = await index("http://asked.parity.test/page");
+      assert.equal(asked.isError, true, asked.text);
+      assert.ok(asked.text.startsWith(C.USER_ASK_REASON_PREFIX + "WebFetch(domain:asked.parity.test)"), asked.text);
+      const hopAsk = await index("http://docs.parity.test/hop-ask");
+      assert.ok(hopAsk.text.startsWith(C.USER_ASK_REASON_PREFIX + "WebFetch(domain:asked.parity.test)"), hopAsk.text);
+      assert.deepEqual(p.seen.map((x) => x.url), ["http://docs.parity.test/hop", "http://docs.parity.test/hop-ask"], "no denied or asked host was fetched");
+      const fine = await index("http://docs.parity.test/page");
+      assert.equal(fine.isError, false, fine.text);
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
       await p.close();
       rmSync(root, { recursive: true, force: true });
     }

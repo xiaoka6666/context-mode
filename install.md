@@ -173,6 +173,21 @@ Remove:
 context-mode setup --remove --agents vscode
 ```
 
+### OpenClaw ([page](docs/install/openclaw.md))
+
+OpenClaw has no install command of its own, so it uses the npm route:
+
+```sh
+npm i -g context-mode
+context-mode setup --agents openclaw
+```
+
+Remove:
+
+```sh
+context-mode setup --remove --agents openclaw
+```
+
 ## Remove the plugin
 
 To remove it from one agent, run that agent's Remove lines above. If `context-mode setup` also ran for that agent, run `context-mode setup --remove --agents <id>` first; the agent's page has the exact line.

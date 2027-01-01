@@ -23,7 +23,7 @@ import {
 import { CtxError } from "../contracts/errors.ts";
 import type { DbHandle } from "../contracts/types.ts";
 import { closeDb, withWrite } from "./db.ts";
-import { setChunkDeletes } from "./fts.ts";
+import { LAYOUT_SWEEP, setChunkDeletes } from "./fts.ts";
 import { hostSessions } from "./host-session.ts";
 import { isLive, listLiveOwners, liveOwnersSince } from "./owners.ts";
 import { applyMigrations } from "./schema.ts";
@@ -96,6 +96,7 @@ export function retentionStatements(now: number, warm?: { since: number; session
     ...select,
     ...setChunkDeletes(GONE).map((sql) => ({ sql, args: [] })),
     { sql: DELETE_SOURCES, args: [] },
+    { sql: LAYOUT_SWEEP, args: [] },
     { sql: "DROP TABLE " + GONE, args: [] },
   ];
 }
@@ -201,7 +202,10 @@ function sweepOne(configDir: string, projectKey: string, cutoff: number): boolea
 
 // No live owner and no access since cutoff, under the write lock; D-SWEEP-REOPEN-1: and no other connection open after
 // this one closed (the last connection to close removes the WAL file, so a WAL file left means another has the store).
+// D-1656-SWEEP-NO-STORE-1: a folder with none of the store files (made by hand, or a hook's pending/ spool before the
+// first store open) is no store to judge: kept, and no file is made there. Orphan -wal/-shm still throw DB_GONE.
 function deadStore(dbPath: string, configDir: string, projectKey: string, cutoff: number): boolean {
+  if (![dbPath, dbPath + DB_WAL_SUFFIX, dbPath + DB_SHM_SUFFIX].some((f) => existsSync(f))) return false;
   const db = openForSweep(dbPath, projectKey);
   let dead: boolean;
   try {

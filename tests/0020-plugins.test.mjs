@@ -981,6 +981,36 @@ describe("ADR-0020 plugins", () => {
       assert.equal((await rowsOf("pi-1352-d", "toolerr")).length, 1, "the error row is written");
     });
 
+    // #1674 (D-1674-PI-NESTED-1): Pi 1.12 runs a tool's ctx.executeTool() calls (codemode scripts) through the tool_call
+    // and tool_result handlers; each carries parentToolCallId and the id <parent>/<n> (Pi docs/extensions.md "Calling
+    // Other Tools"). The result goes back to the calling tool, never to the model, as with Claude Code's repl_ calls
+    // (D-1471-SCRIPT-CALL-1, -2): the nested result stays whole and a nested read of a large file is not denied.
+    test("[#1674] a nested call (parentToolCallId) gets its large result whole and it is indexed; a nested read of a large file is allowed; the model's own calls are still replaced and denied", async () => {
+      const handlers = new Map();
+      piExtension({ on: (n, f) => handlers.set(n, f), registerTool() {} });
+      const sid = "pi-1674";
+      const ctx = { cwd: repo, sessionManager: { getSessionId: () => sid } };
+      await handlers.get("before_agent_start")({ systemPrompt: "" }, ctx);
+      const grep = (id, parent) => ({ toolName: "grep", toolCallId: id, ...(parent === undefined ? {} : { parentToolCallId: parent }),
+        input: { pattern: "Section" }, content: [{ type: "text", text: PAGE }], isError: false });
+      assert.equal(await handlers.get("tool_result")(grep("call_7/1", "call_7"), ctx), undefined, "the script gets the nested result whole");
+      const db = await openDb(resolveProject("pi", { env: process.env, argv: [], cwd: repo, piCwd: repo }));
+      let src = [];
+      for (let i = 0; i < 100 && src.length === 0; i++) {
+        src = db.raw.prepare("SELECT label FROM sources WHERE session_id = ?").all(sid);
+        if (src.length === 0) await sleep(20);
+      }
+      assert.ok(src.length === 1 && src[0].label.includes("call_7/1"), "the nested output is indexed: " + JSON.stringify(src));
+      const top = await handlers.get("tool_result")(grep("call_8"), ctx);
+      assert.ok(top && Buffer.byteLength(top.content[0].text) < Buffer.byteLength(PAGE) / 2, "the model's own grep is still replaced");
+      const big = join(repo, "nested-big.txt");
+      writeFileSync(big, "z".repeat(40000));
+      const read = (id, parent) => ({ toolName: "read", toolCallId: id, ...(parent === undefined ? {} : { parentToolCallId: parent }), input: { path: big } });
+      assert.equal(await handlers.get("tool_call")(read("call_9/2", "call_9"), ctx), undefined, "the script's read is allowed");
+      const denied = await handlers.get("tool_call")(read("call_10"), ctx);
+      assert.equal(denied?.block, true, "the model's own read of the same file is still denied");
+    });
+
     test("[#1439] the stub names the ordered read, and that exact call gives the output back from byte 0 with its responseId", async () => {
       // #1439: the pointer named only the ranked call; with prompt words (D-HA-GEMINI-HINT-1) that call returns ranked
       // hits, so a responseId at the head of a fetch_content text was gone. ADR-0027 FR2: the stub names the exact way back.
@@ -1002,7 +1032,7 @@ describe("ADR-0020 plugins", () => {
       // D-1439-ORDERED-HANDLE-1: the handle line names the ranked call, then the same call with queries:[""] for the ordered read.
       const head = ', source:"';
       const at = stub.indexOf(head);
-      assert.ok(at >= 0 && stub.endsWith(' ([""] in order)') && stub.includes("Cut, "), "the stub names the ordered read: " + stub);
+      assert.ok(at >= 0 && stub.endsWith(' ([""] for all)') && stub.includes("Cut, "), "the stub names the ordered read: " + stub);
       const source = stub.slice(at + head.length, stub.indexOf('"', at + head.length));
       const r = await tools.get("ctx_search").execute("e2", { queries: [""], source }, undefined, undefined, ctx);
       const back = r.content.map((c) => c.text).join("");
@@ -1039,7 +1069,7 @@ describe("ADR-0020 plugins", () => {
       assert.ok(line.startsWith(cue), "the cut cue with the full size is its own sentence: " + line);
       assert.equal(line.slice(cue.length, call), "Call ", "a plain verb comes right before the call: " + line);
       const close = line.indexOf("})", call) + 2;
-      assert.equal(line.slice(close), ' ([""] in order)', "after the call only the ordered-read note in brackets: " + line);
+      assert.equal(line.slice(close), ' ([""] for all)', "after the call only the ordered-read note in brackets: " + line);
       const old = "Cut, " + Buffer.byteLength(text) + " B: " + line.slice(call, close) + '; queries:[""] in order';
       assert.ok(Buffer.byteLength(line) <= Buffer.byteLength(old), Buffer.byteLength(line) + " > " + Buffer.byteLength(old) + ": " + line);
       // The exact call in the line runs as written and gives back the asked row; the ordered read still starts at byte 0.

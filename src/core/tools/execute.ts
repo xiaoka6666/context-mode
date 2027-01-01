@@ -8,13 +8,13 @@ import { tmpdir } from "node:os";
 import { dirname, join, parse, resolve } from "node:path";
 import { z } from "zod/v4";
 import {
-  BACKGROUND_HOLD_NOTE, BACKGROUND_REPLY_PREFIX, CANCELLED_LINE, COLLECT_MAX_BYTES, EXEC_LANGUAGES, EXEC_PREVIEW_BYTES, EXEC_TIMEOUT_MS, OUTPUT_CAP, SHELL_FAMILY, SOURCE_LABEL_MAX_CHARS,
+  BACKGROUND_HOLD_NOTE, BACKGROUND_REPLY_PREFIX, CANCELLED_LINE, COLLECT_MAX_BYTES, EXEC_LANGUAGES, EXEC_PREVIEW_BYTES, EXEC_TIMEOUT_MAX_MS, EXEC_TIMEOUT_MS, OUTPUT_CAP, SHELL_FAMILY, SOURCE_LABEL_MAX_CHARS,
 } from "../contracts/constants.ts";
 import { CtxError, formatError } from "../contracts/errors.ts";
 import type { ExecuteInput, JournalFacts, ToolContext, ToolReply } from "../contracts/types.ts";
 import { moreLine, selectChunks } from "../index/select.ts";
 import { canonicalKey } from "../journal/append.ts";
-import { allowedRootOf } from "../project/contain.ts";
+import { allowedRootOf, rootsOf } from "../project/contain.ts";
 import { capBytes } from "../sandbox/cap.ts";
 import { buildChildEnv } from "../sandbox/env.ts";
 import { rewriteWindowsBuildTools } from "../sandbox/win-build.ts";
@@ -22,8 +22,11 @@ import { findRuntime, noRuntimeError } from "../sandbox/runtimes.ts";
 import { runProcess, type RunResult } from "../sandbox/spawn.ts";
 import { nodeLaunch } from "../sandbox/host-node.ts";
 import { closeDb, openDb } from "../store/db.ts";
+import { shortStderr, stderrLine, stderrNotStored, withStderr } from "../index/stderr.ts";
 import { indexText } from "../index/text.ts";
+import { sourceHandle } from "../store/fts.ts";
 import { unknownField } from "./search.ts";
+import { checkCall } from "./user-rules.ts";
 
 export type { ExecuteInput } from "../contracts/types.ts";
 
@@ -35,7 +38,7 @@ export const ctxExecuteSchema = z.object({
   code: z.string().min(1),
   file: z.string().optional(),
   intent: z.string().optional(),
-  timeoutMs: z.number().int().positive().max(EXEC_TIMEOUT_MS).optional(),
+  timeoutMs: z.number().int().positive().max(EXEC_TIMEOUT_MAX_MS).optional(), // #1669: EXEC_TIMEOUT_MS is the default only
   background: z.boolean().optional(),
   summary: z.boolean().optional(),
 }, { error: unknownField }).strict(); // 00 §5.2 step 1: the SDK validates first, so the text lives on the schema
@@ -61,7 +64,7 @@ const SOFT_EXIT = 1;
 // group, runs the code, then removes the temp dir. The pid names the whole background tree.
 // #1612 D-1612-BG-TIMEOUT-1: <ms> after the dir is the caller's own timeoutMs ("0": none given). At that bound "run" removes
 // the dir and ends the tree: SIGKILL to the group it leads (POSIX), taskkill /T on the child (Windows). With no timeoutMs
-// the tree runs until it ends: background is the way past EXEC_TIMEOUT_MS (the TIMEOUT fix line names it).
+// the tree runs until it ends (a dev server). Its output goes nowhere: a job whose output matters is awaited with a larger timeoutMs (#1669).
 export const LAUNCHER = [
   'const { spawn, spawnSync } = require("node:child_process");',
   'const { rmSync } = require("node:fs");',
@@ -95,10 +98,11 @@ function schemaLine(issue: z.core.$ZodIssue): string {
 // cannot be a symlink, so the nearest existing ancestor decides containment. A file that does not exist
 // yet inside the project still runs (GP4/deleted-cwd-no-ansi); the code sees CTX_FILE and decides.
 // D-1398-HOST-ROOTS-1: a folder the host granted this call counts as inside.
-function fileError(given: string, abs: string, root: string, hostRoots: readonly string[] | undefined): ToolReply | null {
+function fileError(given: string, abs: string, roots: readonly string[], hostRoots: readonly string[] | undefined): ToolReply | null {
   let dir = abs;
   while (!existsSync(dir) && dirname(dir) !== dir) dir = dirname(dir);
-  if (allowedRootOf(root, hostRoots, dir) !== undefined) return null;
+  if (allowedRootOf(roots, hostRoots, dir) !== undefined) return null;
+  const root = roots[0];
   return { ...fail(new CtxError("OUTSIDE_ROOT", { p: given, root }).toLine()), outsideRoot: true };
 }
 
@@ -141,27 +145,48 @@ function spawnFailed(argv0: string, cwd: string): string {
   return new CtxError("SPAWN_FAILED", { detail: argv0 + " gave no exit code in " + cwd }).toLine();
 }
 
+// D-1650-STDERR-OK-1: a store that cannot open or write never turns a command that succeeded into an error.
+async function storedStderr(ctx: ToolContext, label: string, stderr: Buffer): Promise<string> {
+  try {
+    const db = await openDb(ctx.project, { inCall: true });
+    try {
+      return stderrLine(db, ctx.project, ctx.sessionId, label, stderr, (id) => 'ctx_search({queries:[""], source:' + JSON.stringify(sourceHandle(id)) + "})");
+    } finally {
+      closeDb(db);
+    }
+  } catch (err) {
+    return stderrNotStored(stderr, err);
+  }
+}
+
 // Steps 12-17.
 async function finish(input: ExecuteInput, ctx: ToolContext, r: RunResult, exitCode: number, journal: JournalFacts): Promise<ToolReply> {
   const isError = exitCode !== 0 && !(input.language === "shell" && exitCode === SOFT_EXIT && r.stderr.length === 0);
   const combined = r.stdout.toString("utf8") + (exitCode !== 0 ? r.stderr.toString("utf8") : "") + (r.held === true ? "\n" + BACKGROUND_HOLD_NOTE + "\n" : "");
   const fullBytes = Buffer.byteLength(combined, "utf8");
+  const sandboxBytes = fullBytes + (exitCode === 0 ? r.stderr.length : 0);
   const head = summaryLine(exitCode, fullBytes);
   const intent = input.intent ?? "";
   // Step 14: the whole reply, summary and echo included, fits; nothing to index (D-M2-T10-6).
   // D-EXEC-BARE-1: exit 0 and the whole output in the reply, no echo: the head line says nothing the
   // reply does not already hold, so the reply is the output. Empty output keeps the head.
   const bare = exitCode === 0 && input.summary !== true && combined !== "";
+  // #1650 D-1650-STDERR-OK-1: stderr at exit 0 ends the reply: its text when short, else its size and the call that reads it.
+  const label = sourceLabel(input.code);
+  let err = exitCode === 0 ? shortStderr(r.stderr) : "";
+  if (err === null) {
+    err = await storedStderr(ctx, label, r.stderr);
+  }
+  const errBytes = err === "" ? 0 : Buffer.byteLength(err, "utf8") + 1;
   const direct = (bare ? "" : head + "\n") + (input.summary === true ? echoBlock(input.language, input.code) + "\n" : "") + combined;
-  const fits = Buffer.byteLength(head + "\n" + (input.summary === true ? echoBlock(input.language, input.code) + "\n" : "") + combined, "utf8") <= OUTPUT_CAP;
+  const fits = Buffer.byteLength(head + "\n" + (input.summary === true ? echoBlock(input.language, input.code) + "\n" : "") + combined, "utf8") + errBytes <= OUTPUT_CAP;
   if (intent === "" && fits) {
-    return { text: direct, isError, sandboxBytes: fullBytes, journal };
+    return { text: withStderr(direct, err), isError, sandboxBytes, journal };
   }
   // Steps 15-17: index the full output, then select whole chunks within what is left of the cap.
   // D-EXEC-PREVIEW-1: output that does not fit OUTPUT_CAP gets a preview of EXEC_PREVIEW_BYTES; a small
   // output with an intent keeps the whole OUTPUT_CAP budget.
-  const label = sourceLabel(input.code);
-  const budget = (fits ? OUTPUT_CAP : EXEC_PREVIEW_BYTES) - Buffer.byteLength(head, "utf8") - 2 - moreReserve(intent, label);
+  const budget = (fits ? OUTPUT_CAP : EXEC_PREVIEW_BYTES) - Buffer.byteLength(head, "utf8") - 2 - moreReserve(intent, label) - errBytes;
   const db = await openDb(ctx.project, { inCall: true }); // D-1457-INPROC-DEFER-4
   let picked: { text: string; more: string | null };
   try {
@@ -173,7 +198,7 @@ async function finish(input: ExecuteInput, ctx: ToolContext, r: RunResult, exitC
     closeDb(db);
   }
   const text = head + "\n" + picked.text + (picked.more === null ? "" : "\n" + picked.more);
-  return { text: capBytes(text, OUTPUT_CAP).text, isError, sandboxBytes: fullBytes, journal };
+  return { text: capBytes(withStderr(text, err), OUTPUT_CAP).text, isError, sandboxBytes, journal };
 }
 
 async function handler(raw: ExecuteInput, ctx: ToolContext): Promise<ToolReply> {
@@ -181,12 +206,15 @@ async function handler(raw: ExecuteInput, ctx: ToolContext): Promise<ToolReply> 
   const parsed = ctxExecuteSchema.safeParse(raw);
   if (!parsed.success) return fail(schemaLine(parsed.error.issues[0]));
   const input: ExecuteInput = parsed.data;
+  // D-SEC-TOOL-RULES-1 (M1, S0, M3): the user's deny and ask rules, as the hook applies them; the file by every name it has.
+  const refused = checkCall(TOOL, input as unknown as Record<string, unknown>, ctx);
+  if (refused !== null) return refused;
   // Steps 2-3.
   const cwd = ctx.project.worktree;
   const extra: Record<string, string> = { ...PLAIN_OUTPUT_ENV };
   if (input.file !== undefined) {
     const abs = resolve(cwd, input.file);
-    const bad = fileError(input.file, abs, ctx.project.containmentRoot, ctx.hostRoots);
+    const bad = fileError(input.file, abs, rootsOf(ctx.project), ctx.hostRoots);
     if (bad !== null) return bad;
     extra.CTX_FILE = abs;
   }

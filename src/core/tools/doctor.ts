@@ -22,6 +22,7 @@ import { bundleVersion, npmRegistryUrl, checkMcp, checkMode, checkNode, checkPro
 import { checkHookRoundTrip } from "../ops/doctor-hook.ts";
 import { lastHookError } from "../hooks/fallback.ts";
 import { healD8, healOrphan } from "../ops/db-heal.ts";
+import { forgetIntegrity } from "../ops/integrity.ts";
 import { buildReport, buildReportHead } from "../ops/report.ts";
 import { unsupportedHostOf } from "../ops/unsupported-host.ts";
 import type { UnsupportedHost } from "../contracts/constants.ts";
@@ -31,7 +32,7 @@ import { environmentLine, runtimeInfo, writeIssueReport } from "../ops/doctor-is
 import { claudeDirOf, hostUpdateCommand, codexDirOf, codexRunDirOf, homeDirOf, copilotDirOf, geminiDirOf, kiroDirOf, opencodeCacheDirOf, opencodeDirOf, piAgentDirOf, requireHomeDir, resolveConfigDir } from "../project/config-dir.ts";
 import { indexText } from "../index/text.ts";
 import { buildChildEnv } from "../sandbox/env.ts";
-import { skippedRuleFiles } from "../policy/user-deny.ts";
+import { ruleDirsOf, skippedRuleFiles } from "../policy/user-deny.ts";
 import { closeDb, openDb } from "../store/db.ts";
 
 export type { CtxDoctorInput } from "../contracts/types.ts";
@@ -137,13 +138,13 @@ export async function runDoctorChecks(ctx: ToolContext, adapter: AdapterRow, hos
     D6: () => checkMcp(ctx, adapter),
     D7: () => checkProject({ project, adapter, piCwd: host.piCwd }),
     D8: async () => {
-      const r = await checkDb(project, { bundleDir: host.bundleDir, version: bundleVersion(host.bundleDir), sha: BUNDLE_SHA }); // D-1425-D8-NEWER-1
+      const r = await checkDb(project, { bundleDir: host.bundleDir, version: bundleVersion(host.bundleDir), sha: BUNDLE_SHA }, { env: buildChildEnv(env), signal: ctx.signal }); // D-1425-D8-NEWER-1, D-1672-INTEGRITY-CHILD-1
       integrityFailed = r.integrityFailed;
       orphan = r.orphan;
       return r.row;
     },
     D9: () => checkIndex(project),
-    D10: () => checkMode(adapter, ctx.hostPermission, skippedRuleFiles(project.worktree, adapter.id, env)), // D-1331-OC-PERM-1, D-1470-SETTINGS-SKIP-1
+    D10: () => checkMode(adapter, ctx.hostPermission, skippedRuleFiles(ruleDirsOf(project), adapter.id, env)), // D-1331-OC-PERM-1, D-1470-SETTINGS-SKIP-1
     D11: () => checkRuntimes(env, checkShell(env)),
   };
   const rows: DoctorRow[] = [];
@@ -157,6 +158,7 @@ export async function runDoctorChecks(ctx: ToolContext, adapter: AdapterRow, hos
   }
   if (!integrityFailed) return rows;
   // Step 7: the sole write. healD8 returns the updated D8 row (PASS lossless, or FAIL recreate).
+  forgetIntegrity(project.dbPath); // the heal changes the store (D-1672-INTEGRITY-CHILD-1)
   rows[at] = await guard("D8", () => {
     const configDir = resolveConfigDir(env);
     return healD8({ project, configDir, serverId: ownServerId(configDir, project.projectKey), row: rows[at] as DoctorRow });

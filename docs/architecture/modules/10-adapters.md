@@ -88,7 +88,7 @@ Note (DECISIONS-r9 V9): Claude Code's `compactSummary: "host"` row stays `"host"
 |---|---|---|---|---|---|
 | `claude-code` | `SessionStart` | `UserPromptSubmit` | `PreToolUse` | `PostToolUse` | — (source=`compact` on SessionStart) |
 | `codex` | `SessionStart` | `UserPromptSubmit` | `PreToolUse` | `PostToolUse` | — (source on SessionStart) |
-| `gemini` | — (dropped, D-FU-GCH-1; resume hint on the first `BeforeAgent` of a session, D-FU-GCH-2) | `BeforeAgent` | `BeforeTool` | `AfterTool` | `PreCompress` |
+| `gemini` | — (dropped, D-FU-GCH-1; no resume hint, D-1670-RESUME-ROWS-1) | `BeforeAgent` | `BeforeTool` | `AfterTool` | `PreCompress` |
 | `qwen` | `SessionStart` | `UserPromptSubmit` | `PreToolUse` | `PostToolUse` | — (source on SessionStart) |
 | `copilot-cli` | `sessionStart` | `userPromptSubmitted` | `preToolUse` | `postToolUse` | — (no PreCompact hook; substitute is the next `userPromptSubmitted`/`preToolUse`) |
 | `vscode` | `SessionStart` | `UserPromptSubmit` | `PreToolUse` | `PostToolUse` | — (no PreCompact hook; substitute is the next `UserPromptSubmit`) |
@@ -97,7 +97,7 @@ Note (DECISIONS-r9 V9): Claude Code's `compactSummary: "host"` row stays `"host"
 | `pi` | `session_start` (compact: `session_compact`) | `input` | `tool_call` | `tool_result` | — (`session_compact` event covers it) |
 | `opencode` | session hook `context` | session hook `prompt` | `execute.before` | `execute.after` | session hook `compaction` |
 
-First-turn resume hint (D-FU-GCH-2): a row whose `eventMap` has no `SessionStart` gets the resume hint from `UserPromptSubmit` instead. It fires when all of these hold: the payload session id has no journal row yet (first turn), the `resume-hint` marker for that session is unused (`shouldHint`, once per session), and the worktree already holds a journal row of this agent (something to resume). The check runs before the turn's own prompt row is queued. A later turn of the same session never gets it (GP6/no-resume-hint-mid-session, GP6/gemini-resume-hint-first-turn-only).
+Resume hint (D-1670-RESUME-ROWS-1, replaces D-FU-GCH-2): a row whose `eventMap` has no `SessionStart` (Gemini) gets none. A first turn has no journal row of its session, and `ctx_resume` reads that session only, so the hint led to an empty answer (GP6/no-resume-hint-mid-session, GP6/gemini-first-turn-no-resume-hint).
 
 Template hook files: `hooks/codex.json`, `hooks/vscode.json` and `hooks/copilot-cli.json` are templates. These hosts have no documented plugin-root variable, so the commands hold the bare `node hook.mjs` form; the install docs one-line writer fills the absolute path (D-FU-RM-TEMPLATES-1). Do not copy them by hand.
 
@@ -225,7 +225,7 @@ export function encode(ev: CanonicalHookEvent, d: Decision, extra?: string): Hoo
 | result (Post) | `tool_response.is_error` |
 | hint field | `hookSpecificOutput.additionalContext` |
 | deny field | `hookSpecificOutput.permissionDecision="deny"` + reason, or process exit `2` |
-| replace field | none — Codex has no `updatedToolOutput` equivalent; case C has no substitute (documented gap) |
+| replace field | top-level `decision="block"` + `reason`: the reason takes the place of the tool result (D-1666-CODEX-REPLACE-1). Only for a `Bash` call that the model itself made and whose exit code the transcript (`transcript_path`) holds. A Code Mode script's call and case C stay whole |
 
 Install note (DECISIONS-r9 R6): `--dangerously-bypass-hook-trust` and `sandbox_workspace_write.network_access = true` are live-harness flags for `codex exec` only (no trust prompt exists in `exec`; localhost fixtures need network) — never set for an interactive Codex session. A user approves hook trust once in the interactive CLI; `ctx_doctor` reports "Codex hooks not trusted" when the hooks file exists and no hook row was ever journaled for a Codex session (`probe-codex.md` Setup).
 

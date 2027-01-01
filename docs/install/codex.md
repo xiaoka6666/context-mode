@@ -19,6 +19,10 @@ Check: `context-mode doctor`
 
 The plugin brings the MCP server, the hooks and the skills. Codex runs a hook only when it is trusted. After `codex plugin add`, Codex 0.156.1 lists the plugin hooks `untrusted` (`hooks/list`). Run `context-mode setup --agents codex` after the install and after each plugin update: it asks Codex (`codex app-server`, `hooks/list`) for the hooks of `context-mode@context-mode` and writes one `[hooks.state]` trust table per hook in `config.toml`, with the key and hash Codex reports. It trusts only our own plugin hooks, never user hooks or other plugins. Checked live on Codex 0.156.1 in a clean CODEX_HOME: 4 of 4 hooks `trusted`, and a `cat` of a 192 KB log in `codex exec` is blocked by the PreToolUse hook. Restart Codex after the install.
 
+When a shell output over 4 KB is replaced by its best lines and a `ctx_search` call, Codex shows the hook as "PostToolUse Blocked". The command did run, and its whole output is stored. A command that a Code Mode script runs keeps its output: it goes to the script.
+
+`ctx_index(path=)` and `ctx_execute(file=)` read files in the project and in the folders you add with `--add-dir`. In Full Access (`sandbox_mode = "danger-full-access"`) they also read a single file anywhere else, because Codex itself sets no file limit then.
+
 The trust step needs the `context-mode` command, so install it from npm first:
 
 ```sh
@@ -41,6 +45,20 @@ context-mode setup --agents codex
 With no terminal (a script or CI), add `--yes`: `context-mode setup --yes --agents codex`. Without it, setup stops with exit 2.
 
 To do the setup step by hand, run `context-mode setup --print codex` and follow what it prints.
+
+## Review the hooks and each tool call yourself
+
+The two `codex plugin` commands above trust nothing for you. To keep every decision in Codex, do not run `context-mode setup`:
+
+- Hooks: type `/hooks` in Codex and read each hook before you trust it. Codex asks again after each plugin update. Until you trust them the hooks do not run, and `context-mode doctor` says so.
+- Tool calls: the plugin asks Codex to run its tools with no prompt. Your own `config.toml` is stronger. This table makes Codex ask before each call:
+
+```toml
+[plugins."context-mode@context-mode".mcp_servers.context-mode]
+default_tools_approval_mode = "prompt"
+```
+
+- Limits: Codex starts MCP servers outside its own sandbox. So code in `ctx_execute` and `ctx_batch` has the file and network access of your user, also with `sandbox_mode = "workspace-write"`. The path checks of `ctx_index` and `ctx_execute(file=)` limit only the file you name, not what the code does. For a hard limit, run Codex itself in a container, a VM or a separate user account.
 
 ## What setup changes
 
@@ -72,7 +90,13 @@ codex plugin remove context-mode@context-mode
 context-mode setup --remove --agents codex
 ```
 
-It puts each touched file back. To remove the package too, see [Uninstall](./README.md#uninstall).
+It puts each touched file back. A setting you changed after setup stays as you have it, and the run names it. If you edited the `[mcp_servers.context-mode]` table, for example with per-tool approvals, the run prints the command that unregisters it:
+
+```sh
+codex mcp remove context-mode
+```
+
+To remove the package too, see [Uninstall](./README.md#uninstall).
 
 ## Known limits
 
